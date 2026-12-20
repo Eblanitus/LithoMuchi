@@ -1,0 +1,6 @@
+/.horizon
+/target
+/Cargo.lock
+/data
+/assets
+/src/litho_core

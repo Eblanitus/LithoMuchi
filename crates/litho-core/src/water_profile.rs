@@ -17,10 +17,12 @@ pub enum ValleyClass {
     MountainV,
     GlacialU,
     Canyon,
+    /// ВО6 (§5.2): переплетённая река. Только `v1-dev-w`.
+    Braided,
 }
 
 impl ValleyClass {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     /// Индекс в таблицах `floodplain_w` и `wall_slope` (§6.9).
     pub const fn table_index(self) -> usize {
@@ -30,6 +32,7 @@ impl ValleyClass {
             Self::MountainV => 2,
             Self::GlacialU => 3,
             Self::Canyon => 4,
+            Self::Braided => 5,
         }
     }
 
@@ -40,6 +43,7 @@ impl ValleyClass {
             Self::MountainV => "mountain_v",
             Self::GlacialU => "glacial_u",
             Self::Canyon => "canyon",
+            Self::Braided => "braided",
         }
     }
 
@@ -48,10 +52,11 @@ impl ValleyClass {
     const fn severity(self) -> u8 {
         match self {
             Self::Plain => 0,
-            Self::Upland => 1,
-            Self::GlacialU => 2,
-            Self::MountainV => 3,
-            Self::Canyon => 4,
+            Self::Braided => 1,
+            Self::Upland => 2,
+            Self::GlacialU => 3,
+            Self::MountainV => 4,
+            Self::Canyon => 5,
         }
     }
 
@@ -61,7 +66,8 @@ impl ValleyClass {
             1 => Self::Upland,
             2 => Self::MountainV,
             3 => Self::GlacialU,
-            _ => Self::Canyon,
+            4 => Self::Canyon,
+            _ => Self::Braided,
         }
     }
 }
@@ -84,6 +90,10 @@ pub struct ValleyClassInput {
     pub plateau: f64,
     /// Уклон профиля `W` в точке (блок на блок).
     pub slope: f64,
+    /// ВО6: ширина русла `w` в блоках (`core_l * l_blocks`).
+    pub width_blocks: f64,
+    /// ВО6: `R = PET / P` (braided при `R ≥ 2`).
+    pub pet_over_precip: f64,
 }
 
 /// §5.2: первое подходящее условие.
@@ -101,6 +111,17 @@ pub fn valley_class(input: ValleyClassInput, water: &WaterUpdateParams) -> Valle
     // №3 горная V: крутой профиль или горы по эрозии.
     if input.slope >= 1.0 / 32.0 || input.erosion_e0_e1 {
         return ValleyClass::MountainV;
+    }
+    // ВО6, №4: braided — пологий уклон 1/128…1/32, широкое русло и
+    // полярный пояс P0–P1 либо сухость R ≥ 2. Класс существует только в W.
+    // Порог w ≥ 4.5 (в плане 8.0) откалиброван по замеру на 16 сидах gameplay (Д-148):
+    // в геймплее `core_l * L` почти не достигает 8 блоков (кандидаты 4.2–6.0).
+    if water.braided_enabled
+        && (1.0 / 128.0..1.0 / 32.0).contains(&input.slope)
+        && input.width_blocks >= 4.5
+        && (input.polar_belt || input.pet_over_precip >= 2.0)
+    {
+        return ValleyClass::Braided;
     }
     // №5 холмистая.
     if input.depth_blocks >= water.gorge_upland_blocks {
@@ -154,6 +175,8 @@ pub enum WaterBody {
     SagPond,
     Crater,
     Oxbow,
+    /// ВО8: солёное озеро (замкнутая котловина при R ≥ 2 с уровнем по балансу).
+    SaltLake,
 }
 
 impl WaterBody {
@@ -175,6 +198,8 @@ impl WaterBody {
             BedMaterial::Clay
         } else if self == Self::Crater {
             BedMaterial::Tuff
+        } else if self == Self::SaltLake {
+            BedMaterial::Salt
         } else {
             BedMaterial::Gravel
         }
@@ -199,6 +224,7 @@ impl WaterBody {
             Self::SagPond => "sag_pond",
             Self::Crater => "crater",
             Self::Oxbow => "oxbow",
+            Self::SaltLake => "salt_lake",
         }
     }
     /// Биты 12–17 в `info_code()` (§6.8).
@@ -221,6 +247,7 @@ impl WaterBody {
             Self::SagPond => 14,
             Self::Crater => 15,
             Self::Oxbow => 16,
+            Self::SaltLake => 17,
         }
     }
 }
@@ -278,6 +305,7 @@ impl From<crate::hydrology::SurfaceKind> for WaterBody {
             crate::hydrology::SurfaceKind::Swamp => Self::Swamp,
             crate::hydrology::SurfaceKind::DryBasin => Self::DryBasin,
             crate::hydrology::SurfaceKind::DeferredWater => Self::DeferredWater,
+            crate::hydrology::SurfaceKind::SaltLake => Self::SaltLake,
         }
     }
 }
@@ -496,6 +524,33 @@ mod tests {
         let mut i = input();
         i.depth_blocks = 1.0;
         assert_eq!(valley_class(i, &w), ValleyClass::Plain);
+    }
+
+    #[test]
+    fn vo6_braided_requires_slope_width_and_polar_or_arid() {
+        let w = water();
+        let mut i = input();
+        i.slope = 1.0 / 64.0;
+        i.width_blocks = 12.0;
+        i.polar_belt = true;
+        assert_eq!(valley_class(i, &w), ValleyClass::Braided);
+        let mut dry = input();
+        dry.slope = 1.0 / 128.0;
+        dry.width_blocks = 8.0;
+        dry.pet_over_precip = 2.0;
+        assert_eq!(valley_class(dry, &w), ValleyClass::Braided);
+        // Границы: 1/128 включается, 1/32 — уже горная V; w < 4.5 — не braided.
+        let mut edge = input();
+        edge.slope = 1.0 / 32.0;
+        edge.width_blocks = 8.0;
+        edge.polar_belt = true;
+        assert_eq!(valley_class(edge, &w), ValleyClass::MountainV);
+        edge.slope = 1.0 / 128.0;
+        edge.width_blocks = 4.4;
+        assert_eq!(valley_class(edge, &w), ValleyClass::Plain);
+        // Вне W класс не меняется: вызывающая сторона защищает версию.
+        let old = Params::defaults(crate::version::GenVersion::V1Dev, Mode::Gameplay);
+        assert_eq!(valley_class(i, &old.water), ValleyClass::Plain);
     }
 
     #[test]

@@ -1,0 +1,1053 @@
+//! `litospherity:water` feature type (step Г5, I-3 `#21364`).
+//!
+//! Port of Fabric `LithoWaterFeature` (PLAN-WATER-UPDATE §8.2): one pass per
+//! chunk on the `raw_generation` step fills water above sea level from the
+//! `litho-core` column plan — 18×18 columns (chunk plus the one-block ring the
+//! sealing pass needs), bed/shore materials, cave plugs and river lips.
+//!
+//! Horizon differences from the Fabric feature:
+//! - `set_block` is backed only for `NEIGHBORS | CLIENTS`, the flags a vanilla
+//!   feature writes with (no `UPDATE_KNOWN_SHAPE`, no postprocess bookkeeping);
+//! - the static river mask and the postprocess mark cleanup are Fabric
+//!   internals with no Horizon counterpart and are not ported;
+//! - `FeatureContext::dimension()` is not backed yet, so the generator mode is
+//!   chosen from the level height: scientific dimensions are 512 tall
+//!   (`max_y = 447`), gameplay 384 (`max_y = 319`).
+
+use litho_core::water_profile::{BedMaterial, WaterBody};
+use litho_core::{FlowClass, GenVersion, Mode, SurfaceKind, WaterColumn};
+use mod_api::{
+    BiomeModifier, BiomeModifierOperation, BlockKey, BlockState, DatapackEntry, DatapackField,
+    DatapackFieldKind, DatapackValue, FeatureContext, FeatureError, FeatureType, HeightmapType,
+};
+
+use crate::density::DEFAULT_VERSION;
+use crate::registry::{chunk_belongs_to_litospherity, generator_for, is_litospherity_world};
+
+/// Registered feature type name (`litospherity:water`).
+pub const FEATURE_NAME: &str = "water";
+
+/// Sea level: water above it is R2's job.
+pub const SEA_LEVEL: i32 = 63;
+
+/// Chunk column plus one block on every edge (sealing needs the neighbours).
+const SIDE: usize = 18;
+
+/// How many solid blocks above the mirror can be removed (§8.1).
+const CLEAR_ABOVE: i32 = 6;
+
+/// ВВ2: длина волны пятен `disk_sand`/`disk_gravel`/`disk_clay` в блоках.
+const PATCH_SCALE: f64 = 10.0;
+
+/// ВВ2: доля берега с пятном песка/гравия/глины у обычной воды (~30 %).
+const ORDINARY_SHORE_THRESHOLD: f64 = 0.62;
+
+/// ВВ2: спецматериалы (соль, болото, кратер, подмыв) кроют берег почти везде,
+/// но с рваной кромкой.
+const SPECIAL_SHORE_THRESHOLD: f64 = 0.20;
+
+/// ВВ2: второй блок суши у спецматериала — реже.
+const SPECIAL_SHORE_TOP_THRESHOLD: f64 = 0.40;
+
+/// ВВ2: доля естественного дна, которую пятна не трогают.
+const BED_PATCH_THRESHOLD: f64 = 0.55;
+
+/// ВВ2: редкие проплешины родной породы среди гравия/гальки.
+const ROCKY_NATURAL_THRESHOLD: f64 = 0.18;
+
+const NOISE_OCTAVE: u64 = 0x9E37_79B9_7F4A_7C15;
+const NOISE_MATERIAL: u64 = 0x51ED_2709_9D1B_8F1C;
+
+/// Индексы `SURFACE_BLOCKS` для подражания соседу в `sealing`.
+const GRASS_SURFACE: usize = 0;
+const PODZOL_SURFACE: usize = 1;
+const MYCELIUM_SURFACE: usize = 2;
+const MOSS_SURFACE: usize = 5;
+const SNOW_SURFACE: usize = 6;
+
+const SIDES: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+const VERSION_TEXT_MAX_LEN: u32 = 32;
+
+/// Schema of the feature config: `{"type": "litospherity:water"}` is enough.
+pub fn config_fields() -> Vec<DatapackField> {
+    vec![DatapackField::with_default(
+        "version",
+        DatapackFieldKind::Text {
+            max_len: VERSION_TEXT_MAX_LEN,
+        },
+        DatapackValue::Text(DEFAULT_VERSION.as_str().to_owned()),
+    )]
+}
+
+/// `litospherity:water`: the placer.
+///
+/// Block keys are requested once at startup (the mod's `Registrar` owns the
+/// slot they live in); placement only builds states from them.
+#[derive(Clone, Copy, Debug)]
+pub struct WaterFeature {
+    keys: Keys,
+}
+
+impl WaterFeature {
+    /// Request every block key the feature uses.
+    pub fn resolve(mut request: impl FnMut(&str) -> BlockKey) -> Self {
+        let mut materials = [None; 10];
+        for material in [
+            BedMaterial::Sand,
+            BedMaterial::Gravel,
+            BedMaterial::Clay,
+            BedMaterial::Cobble,
+            BedMaterial::Mud,
+            BedMaterial::Moss,
+            BedMaterial::Tuff,
+            BedMaterial::Salt,
+            BedMaterial::Underwash,
+        ] {
+            let id = material_id(material).expect("non-None material has an id");
+            materials[material.code() as usize] = Some(request(id));
+        }
+        let mut surfaces = [request(SURFACE_BLOCKS[0]); SURFACE_BLOCKS.len()];
+        for (slot, id) in surfaces.iter_mut().zip(SURFACE_BLOCKS) {
+            *slot = request(id);
+        }
+        Self {
+            keys: Keys {
+                air: request("minecraft:air"),
+                water: request("minecraft:water"),
+                stone: request("minecraft:stone"),
+                dirt: request("minecraft:dirt"),
+                bedrock: request("minecraft:bedrock"),
+                materials,
+                surfaces,
+            },
+        }
+    }
+}
+
+impl FeatureType for WaterFeature {
+    fn place(
+        &self,
+        context: &mut dyn FeatureContext,
+        origin: [i32; 3],
+    ) -> Result<bool, FeatureError> {
+        let version = parse_version(context.config())
+            .map_err(|error| FeatureError::new(std::io::Error::other(error)))?;
+        let (Some(seed), Some(min_y), Some(max_y)) =
+            (context.seed(), context.min_y(), context.max_y())
+        else {
+            return Ok(false);
+        };
+        let mode = mode_for_height(min_y, max_y);
+        // ГА-3: не вмешиваемся в ванильные миры, где `litospherity:field` не
+        // участвовал в генерации рельефа.
+        if !is_litospherity_world(seed, mode) {
+            return Ok(false);
+        }
+        let Ok(generator) = generator_for(seed, version, mode) else {
+            return Ok(false);
+        };
+
+        let noise_seed = seed as u64;
+        let x0 = origin[0] & !15;
+        let z0 = origin[2] & !15;
+        if !chunk_belongs_to_litospherity(context, &generator, seed, mode, x0, z0) {
+            return Ok(false);
+        }
+        let mut columns = [WaterColumn::default(); SIDE * SIDE];
+        for j in 0..SIDE {
+            for i in 0..SIDE {
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                columns[j * SIDE + i] = generator.water_column(f64::from(x), f64::from(z));
+            }
+        }
+
+        let palette = self.keys.palette(context);
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS | mod_api::BlockUpdateFlags::CLIENTS;
+
+        let mut lowest_source = [None; SIDE * SIDE];
+        let mut placed = 0_usize;
+
+        // Fill and fix the bed.
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                let column = columns[k];
+                let surface = column.level;
+                if surface == WaterColumn::NONE || surface < SEA_LEVEL {
+                    continue;
+                }
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                // level 63 is the sea-mouth river bed (water to y = 62): the
+                // kernel returns it to cut the channel through real blocks.
+                if surface == SEA_LEVEL && column.kind != SurfaceKind::River {
+                    continue;
+                }
+                if surface == SEA_LEVEL
+                    && column.kind == SurfaceKind::River
+                    && is_open_ocean(context, &palette, x, z)
+                {
+                    continue;
+                }
+                let from = (surface - 1).min(max_y);
+                // `bed` is the highest solid block, not the lowest source; keep
+                // at least one source when the bank rounds to level - 1.
+                let floor = column.bed.min(from - 1);
+                // Clear solids above the mirror (a covered column is a metric,
+                // not a reason to cut the terrain forever).
+                let clear_to = (from + CLEAR_ABOVE).min(max_y);
+                let mut y = from + 1;
+                while y <= clear_to {
+                    let pos = [x, y, z];
+                    let Some(above) = context.block(pos) else {
+                        return Ok(false);
+                    };
+                    if !context.is_air(above)
+                        && above.block() != palette.bedrock
+                        && !context.set_block(pos, palette.air, flags)
+                    {
+                        return Ok(false);
+                    }
+                    y += 1;
+                }
+                let mut lowest = from + 1;
+                let stop = min_y.max(floor - 2);
+                let mut y = from;
+                while y >= stop {
+                    let pos = [x, y, z];
+                    let Some(old) = context.block(pos) else {
+                        return Ok(false);
+                    };
+                    if old.block() == palette.bedrock || (y <= floor && !context.is_air(old)) {
+                        break;
+                    }
+                    if old != palette.water && !context.set_block(pos, palette.water, flags) {
+                        return Ok(false);
+                    }
+                    lowest = y;
+                    y -= 1;
+                }
+                if lowest > from {
+                    continue;
+                }
+                lowest_source[k] = Some(lowest);
+                placed += 1;
+                if lowest <= min_y {
+                    continue;
+                }
+                let under = [x, lowest - 1, z];
+                let Some(old) = context.block(under) else {
+                    return Ok(false);
+                };
+                if context.is_air(old) {
+                    if !context.set_block(under, palette.stone, flags) {
+                        return Ok(false);
+                    }
+                } else if old.block() != palette.bedrock {
+                    let target = match bed_material(noise_seed, x, z, &column)
+                        .and_then(|material| palette.material_state(material))
+                    {
+                        Some(state) => state,
+                        None if palette.is_topsoil(old.block()) => palette.dirt,
+                        None => old,
+                    };
+                    if target != old && !context.set_block(under, target, flags) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        // Sealing: water must not leak into the air behind the bank.
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                let column = columns[k];
+                let surface = column.level;
+                if surface == WaterColumn::NONE || surface <= SEA_LEVEL {
+                    continue;
+                }
+                let Some(lowest) = lowest_source[k] else {
+                    continue;
+                };
+                let mut top = (surface - 1).min(max_y);
+                if incoming_top(&columns, k) >= surface {
+                    top = surface.min(max_y);
+                }
+                let shore = palette
+                    .material_state(column.shore_mat)
+                    .or_else(|| palette.material_state(column.bed_mat));
+                for (dx, dz) in SIDES {
+                    let nk = side_index(k, dx, dz);
+                    if columns[nk].level != WaterColumn::NONE {
+                        continue;
+                    }
+                    let nx = x0 - 1 + (nk % SIDE) as i32;
+                    let nz = z0 - 1 + (nk / SIDE) as i32;
+                    // Vanilla ocean is not air: never build a sealing dam into it.
+                    if is_open_ocean(context, &palette, nx, nz) {
+                        continue;
+                    }
+                    let (wall_top, wall_deep) = wall_materials(
+                        context,
+                        &palette,
+                        &WallProbe {
+                            seed: noise_seed,
+                            x: nx,
+                            z: nz,
+                            top,
+                            shore,
+                            special: is_special_bed(&column),
+                            rocky: is_rocky(&column),
+                        },
+                    );
+                    // Сканируем сверху вниз до первого твёрдого блока, затем
+                    // заливаем СНИЗУ ВВЕРХ: тогда `sand`/`gravel` на `y == top`
+                    // никогда не встают над воздухом даже на один тик при
+                    // `BlockUpdateFlags::NEIGHBORS | CLIENTS`.
+                    let mut bottom = top + 1;
+                    let mut scan = top;
+                    while scan >= lowest {
+                        let Some(old) = context.block([nx, scan, nz]) else {
+                            return Ok(false);
+                        };
+                        if !context.is_air(old) {
+                            break;
+                        }
+                        bottom = scan;
+                        scan -= 1;
+                    }
+                    if bottom > top {
+                        continue;
+                    }
+                    let solid_above = top < max_y
+                        && context
+                            .block([nx, top + 1, nz])
+                            .is_some_and(|b| !context.is_air(b));
+                    let air_below = bottom > min_y
+                        && context
+                            .block([nx, bottom - 1, nz])
+                            .is_some_and(|b| context.is_air(b));
+                    let safe_deep = if air_below && palette.is_gravity(wall_deep.block()) {
+                        palette.dirt
+                    } else {
+                        wall_deep
+                    };
+                    for y in bottom..=top {
+                        let is_top = y == top && !solid_above;
+                        let unsupported_gravity =
+                            y == bottom && air_below && palette.is_gravity(wall_top.block());
+                        let block = if is_top && !unsupported_gravity {
+                            wall_top
+                        } else {
+                            safe_deep
+                        };
+                        if !context.set_block([nx, y, nz], block, flags) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Beach: dry land within three blocks of water gets the shore material.
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                let column = columns[k];
+                if column.level != WaterColumn::NONE {
+                    continue;
+                }
+                let Some(shore) = palette.material_state(column.shore_mat) else {
+                    continue;
+                };
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                let Some(height) = context.height(HeightmapType::OceanFloorWg, x, z) else {
+                    return Ok(false);
+                };
+                let top = height - 1;
+                let water_level = i32::from(column.shore_level);
+                let special = is_special_shore(&column);
+                // На обычных реках красим только самую нижнюю кромку у воды
+                // (`top <= water_level`) и не рисуем глину на сухом берегу.
+                let max_top = if special {
+                    water_level + 2
+                } else {
+                    water_level
+                };
+                if top < SEA_LEVEL || top > max_top {
+                    continue;
+                }
+                if !special && column.shore_mat == BedMaterial::Clay {
+                    continue;
+                }
+                // ВВ2: пятна вместо сплошной ленты; у спецматериалов кромка
+                // широкая, но рваная, у обычной воды — редкие диски.
+                let threshold = match (special, top > water_level + 1) {
+                    (true, true) => SPECIAL_SHORE_TOP_THRESHOLD,
+                    (true, false) => SPECIAL_SHORE_THRESHOLD,
+                    (false, _) => ORDINARY_SHORE_THRESHOLD,
+                };
+                if patch_noise(noise_seed, x, z) < threshold {
+                    continue;
+                }
+                // Repaint up to three surface blocks deep on special shores,
+                // and up to two on ordinary shores so tall walls stay earthy.
+                let depth = if special { 2 } else { 1 };
+                let stop = min_y.max(top - depth);
+                let mut y = top;
+                while y >= stop {
+                    let pos = [x, y, z];
+                    let Some(old) = context.block(pos) else {
+                        return Ok(false);
+                    };
+                    if old.block() == palette.bedrock || !palette.is_surface(old.block()) {
+                        break;
+                    }
+                    if !context.set_block(pos, shore, flags) {
+                        return Ok(false);
+                    }
+                    y -= 1;
+                }
+            }
+        }
+
+        // Lips: write the incoming step or fall into the receiving chunk.
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                if lowest_source[k].is_none() {
+                    continue;
+                }
+                let column = columns[k];
+                let lower = column.level;
+                let top = incoming_top(&columns, k);
+                if top < lower {
+                    continue;
+                }
+                let fall = top > lower;
+                let flow = if fall {
+                    palette.falling
+                } else {
+                    palette.flowing
+                };
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                let end = top.min(max_y);
+                let mut y = lower.max(min_y);
+                while y <= end {
+                    let pos = [x, y, z];
+                    let Some(old) = context.block(pos) else {
+                        return Ok(false);
+                    };
+                    if old.block() == palette.bedrock || (!fall && !context.is_air(old)) {
+                        y += 1;
+                        continue;
+                    }
+                    if !context.set_block(pos, flow, flags) {
+                        return Ok(false);
+                    }
+                    y += 1;
+                }
+            }
+        }
+
+        Ok(placed > 0)
+    }
+}
+
+fn load_version(entry: &DatapackEntry) -> Option<&str> {
+    match entry.get("version") {
+        Some(DatapackValue::Text(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn parse_version(entry: &DatapackEntry) -> Result<GenVersion, String> {
+    let raw = load_version(entry).unwrap_or_else(|| DEFAULT_VERSION.as_str());
+    let version = GenVersion::parse(raw)
+        .ok_or_else(|| format!("litospherity:water: unknown generator version '{raw}'"))?;
+    if version == GenVersion::V1 {
+        return Err("litospherity:water: generator version 'v1' is not supported".to_owned());
+    }
+    Ok(version)
+}
+
+/// `dimension()` is not backed yet; the scientific preset is 512 tall.
+fn mode_for_height(min_y: i32, max_y: i32) -> Mode {
+    if max_y.saturating_sub(min_y) > 384 {
+        Mode::Scientific
+    } else {
+        Mode::Gameplay
+    }
+}
+
+fn side_index(k: usize, dx: isize, dz: isize) -> usize {
+    (k as isize + dz * SIDE as isize + dx) as usize
+}
+
+/// Natural open ocean: the floor heightmap is below the sea and the vanilla
+/// water block is already present at sea level.
+fn is_open_ocean(context: &mut dyn FeatureContext, palette: &Palette, x: i32, z: i32) -> bool {
+    context
+        .height(HeightmapType::OceanFloorWg, x, z)
+        .is_some_and(|height| height < SEA_LEVEL)
+        && context.block([x, SEA_LEVEL - 1, z]) == Some(palette.water)
+}
+
+/// Highest incoming fluid block, or `NONE`.
+///
+/// One-block steps need a predicted upper source at this face; only a marked
+/// fall spans a tall drop.
+fn incoming_top(columns: &[WaterColumn; SIDE * SIDE], k: usize) -> i32 {
+    let lower = columns[k].level;
+    let mut top = WaterColumn::NONE;
+    for (dx, dz) in SIDES {
+        let neighbour = columns[side_index(k, dx, dz)];
+        let upper = neighbour.level;
+        if neighbour.kind != SurfaceKind::River || upper <= lower {
+            continue;
+        }
+        let down_flow = columns[k].flow;
+        if upper.saturating_sub(lower) >= 2
+            && neighbour.flow == FlowClass::FallTop
+            && (down_flow == FlowClass::Plunge
+                || down_flow == FlowClass::FallTop
+                || columns[k].kind != SurfaceKind::River)
+        {
+            top = top.max(upper - 1);
+        } else if columns[k].kind == SurfaceKind::River && upper == lower + 1 {
+            top = top.max(lower);
+        }
+    }
+    top
+}
+
+/// ВВ2: хеш клетки решётки в `[0, 1)` (splitmix64 от `(seed, x, z)`).
+fn hash_unit(seed: u64, x: i32, z: i32) -> f64 {
+    let mut h = seed
+        ^ (i64::from(x) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (i64::from(z) as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
+fn smooth_step(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// ВВ2: гладкий 2D value-шум на решётке с шагом `scale` блоков.
+fn value_noise(seed: u64, x: f64, z: f64, scale: f64) -> f64 {
+    let fx = x / scale;
+    let fz = z / scale;
+    let ix = fx.floor();
+    let iz = fz.floor();
+    let tx = smooth_step(fx - ix);
+    let tz = smooth_step(fz - iz);
+    let ix = ix as i32;
+    let iz = iz as i32;
+    let a = hash_unit(seed, ix, iz);
+    let b = hash_unit(seed, ix + 1, iz);
+    let c = hash_unit(seed, ix, iz + 1);
+    let d = hash_unit(seed, ix + 1, iz + 1);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    top + (bottom - top) * tz
+}
+
+/// ВВ2: fbm из двух октав, λ ≈ 8–12 блоков (вторая октава вдвое мельче).
+fn patch_noise(seed: u64, x: i32, z: i32) -> f64 {
+    let x = f64::from(x);
+    let z = f64::from(z);
+    value_noise(seed, x, z, PATCH_SCALE) * 0.65
+        + value_noise(seed ^ NOISE_OCTAVE, x, z, PATCH_SCALE * 0.5) * 0.35
+}
+
+/// ВВ2: материал пятна в точке при `patch_noise >= threshold`.
+fn patch_material(seed: u64, x: i32, z: i32, threshold: f64, rocky: bool) -> Option<BedMaterial> {
+    let cutoff = if rocky {
+        ROCKY_NATURAL_THRESHOLD
+    } else {
+        threshold
+    };
+    if patch_noise(seed, x, z) < cutoff {
+        return None;
+    }
+    let pick = value_noise(
+        seed ^ NOISE_MATERIAL,
+        f64::from(x),
+        f64::from(z),
+        PATCH_SCALE * 0.7,
+    );
+    Some(if rocky {
+        if pick < 0.5 {
+            BedMaterial::Cobble
+        } else {
+            BedMaterial::Gravel
+        }
+    } else if pick < 0.33 {
+        BedMaterial::Clay
+    } else if pick < 0.72 {
+        BedMaterial::Sand
+    } else {
+        BedMaterial::Gravel
+    })
+}
+
+/// ВВ2: порожистое/горное русло, где гравий и галька преобладают.
+fn is_rocky(column: &WaterColumn) -> bool {
+    matches!(
+        column.flow,
+        FlowClass::Riffle
+            | FlowClass::Rapid
+            | FlowClass::Cascade
+            | FlowClass::FallTop
+            | FlowClass::Plunge
+    ) || matches!(column.bed_mat, BedMaterial::Cobble | BedMaterial::Gravel)
+}
+
+/// ВВ2: спецматериал, который сохраняет свою раскладку (болото, соль, туф).
+fn is_special_bed(column: &WaterColumn) -> bool {
+    matches!(
+        column.bed_mat,
+        BedMaterial::Mud | BedMaterial::Moss | BedMaterial::Tuff | BedMaterial::Salt
+    ) || matches!(
+        column.body,
+        WaterBody::Swamp | WaterBody::SaltLake | WaterBody::DryBasin | WaterBody::Crater
+    )
+}
+
+/// ВВ2: берег спецтипа, где материал кроет широко, но рвано.
+fn is_special_shore(column: &WaterColumn) -> bool {
+    matches!(
+        column.shore_mat,
+        BedMaterial::Mud | BedMaterial::Moss | BedMaterial::Tuff | BedMaterial::Salt
+    ) || matches!(
+        column.body,
+        WaterBody::Swamp | WaterBody::SaltLake | WaterBody::DryBasin | WaterBody::Crater
+    )
+}
+
+/// ВВ2: что положить на дно под нижним источником, `None` — оставить грунт.
+fn bed_material(seed: u64, x: i32, z: i32, column: &WaterColumn) -> Option<BedMaterial> {
+    match column.bed_mat {
+        BedMaterial::None => None,
+        bed if is_special_bed(column) => Some(bed),
+        _ => patch_material(seed, x, z, BED_PATCH_THRESHOLD, is_rocky(column)),
+    }
+}
+
+/// ВВ2: материал герметизирующей стенки — подражает соседней поверхности,
+/// а на шумовом пятне берёт его материал.
+#[derive(Clone, Copy)]
+struct WallProbe {
+    seed: u64,
+    x: i32,
+    z: i32,
+    top: i32,
+    shore: Option<BlockState>,
+    special: bool,
+    rocky: bool,
+}
+
+fn wall_materials(
+    context: &mut dyn FeatureContext,
+    palette: &Palette,
+    probe: &WallProbe,
+) -> (BlockState, BlockState) {
+    let WallProbe {
+        seed,
+        x,
+        z,
+        top,
+        shore,
+        special,
+        rocky,
+    } = *probe;
+    if special {
+        let material = shore.unwrap_or(palette.dirt);
+        return (material, material);
+    }
+    if let Some(material) = patch_material(seed, x, z, ORDINARY_SHORE_THRESHOLD, rocky)
+        && let Some(state) = palette.material_state(match material {
+            BedMaterial::Clay => BedMaterial::Sand,
+            other => other,
+        })
+    {
+        return (state, if rocky { palette.stone } else { palette.dirt });
+    }
+    let reference = context
+        .height(HeightmapType::OceanFloorWg, x, z)
+        .and_then(|height| context.block([x, height - 1, z]))
+        .or_else(|| context.block([x, top + 1, z]));
+    let Some(reference) = reference else {
+        return (palette.dirt, palette.dirt);
+    };
+    let key = reference.block();
+    if key == palette.stone.block() {
+        (palette.stone, palette.stone)
+    } else if key == palette.surfaces[SNOW_SURFACE] {
+        (palette.snow, palette.dirt)
+    } else if key == palette.surfaces[GRASS_SURFACE]
+        || key == palette.surfaces[PODZOL_SURFACE]
+        || key == palette.surfaces[MYCELIUM_SURFACE]
+        || key == palette.surfaces[MOSS_SURFACE]
+    {
+        (palette.grass, palette.dirt)
+    } else if palette.is_surface(key) {
+        (palette.dirt, palette.dirt)
+    } else {
+        (shore.unwrap_or(palette.dirt), palette.dirt)
+    }
+}
+
+fn material_id(material: BedMaterial) -> Option<&'static str> {
+    Some(match material {
+        BedMaterial::None => return None,
+        BedMaterial::Sand => "minecraft:sand",
+        BedMaterial::Gravel => "minecraft:gravel",
+        BedMaterial::Clay => "minecraft:clay",
+        BedMaterial::Cobble => "minecraft:cobblestone",
+        BedMaterial::Mud => "minecraft:mud",
+        BedMaterial::Moss => "minecraft:moss_block",
+        BedMaterial::Tuff => "minecraft:tuff",
+        BedMaterial::Salt => "minecraft:calcite",
+        BedMaterial::Underwash => "minecraft:coarse_dirt",
+    })
+}
+
+const SURFACE_BLOCKS: [&str; 12] = [
+    "minecraft:grass_block",
+    "minecraft:podzol",
+    "minecraft:mycelium",
+    "minecraft:coarse_dirt",
+    "minecraft:rooted_dirt",
+    "minecraft:moss_block",
+    "minecraft:snow_block",
+    "minecraft:dirt_path",
+    "minecraft:farmland",
+    "minecraft:mud",
+    "minecraft:sand",
+    "minecraft:dirt",
+];
+
+#[derive(Clone, Copy, Debug)]
+struct Keys {
+    air: BlockKey,
+    water: BlockKey,
+    stone: BlockKey,
+    dirt: BlockKey,
+    bedrock: BlockKey,
+    materials: [Option<BlockKey>; 10],
+    surfaces: [BlockKey; SURFACE_BLOCKS.len()],
+}
+
+impl Keys {
+    fn palette(&self, context: &dyn FeatureContext) -> Palette {
+        let mut materials = [None; 10];
+        for (slot, key) in materials.iter_mut().zip(self.materials) {
+            *slot = key.map(|key| context.state(key));
+        }
+        Palette {
+            air: context.state(self.air),
+            water: context.state(self.water),
+            flowing: context.state_with(self.water, &[("level", "7")]),
+            // У `minecraft:water` нет свойства `falling` — падающая вода задаётся
+            // уровнем `8` (биты 8..=15 в ванили/Horizon).
+            falling: context.state_with(self.water, &[("level", "8")]),
+            stone: context.state(self.stone),
+            dirt: context.state(self.dirt),
+            grass: context.state(self.surfaces[GRASS_SURFACE]),
+            snow: context.state(self.surfaces[SNOW_SURFACE]),
+            bedrock: self.bedrock,
+            materials,
+            surfaces: self.surfaces,
+        }
+    }
+}
+
+struct Palette {
+    air: BlockState,
+    water: BlockState,
+    flowing: BlockState,
+    falling: BlockState,
+    stone: BlockState,
+    dirt: BlockState,
+    grass: BlockState,
+    snow: BlockState,
+    bedrock: BlockKey,
+    materials: [Option<BlockState>; 10],
+    surfaces: [BlockKey; SURFACE_BLOCKS.len()],
+}
+
+impl Palette {
+    fn material_state(&self, material: BedMaterial) -> Option<BlockState> {
+        self.materials
+            .get(material.code() as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn is_surface(&self, block: BlockKey) -> bool {
+        self.surfaces.contains(&block)
+    }
+
+    fn is_gravity(&self, block: BlockKey) -> bool {
+        self.material_state(BedMaterial::Sand)
+            .is_some_and(|s| s.block() == block)
+            || self
+                .material_state(BedMaterial::Gravel)
+                .is_some_and(|s| s.block() == block)
+    }
+
+    /// ВВ2: верхний слой почвы, который под водой логично заменить землёй.
+    fn is_topsoil(&self, block: BlockKey) -> bool {
+        block == self.surfaces[GRASS_SURFACE]
+            || block == self.surfaces[PODZOL_SURFACE]
+            || block == self.surfaces[MYCELIUM_SURFACE]
+            || block == self.surfaces[MOSS_SURFACE]
+            || block == self.surfaces[SNOW_SURFACE]
+    }
+}
+
+/// Biome modifier adding `litospherity:water` to overworld `raw_generation`.
+pub fn biome_modifier() -> BiomeModifier {
+    BiomeModifier {
+        biomes: vec!["#minecraft:is_overworld".to_owned()],
+        operation: BiomeModifierOperation::AddFeatures {
+            features: vec!["litospherity:water".to_owned()],
+            step: "raw_generation".to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(level: i32, kind: SurfaceKind, flow: FlowClass) -> WaterColumn {
+        WaterColumn {
+            level,
+            kind,
+            flow,
+            ..WaterColumn::default()
+        }
+    }
+
+    #[test]
+    fn material_mapping_matches_java() {
+        assert_eq!(material_id(BedMaterial::None), None);
+        assert_eq!(material_id(BedMaterial::Sand), Some("minecraft:sand"));
+        assert_eq!(material_id(BedMaterial::Gravel), Some("minecraft:gravel"));
+        assert_eq!(material_id(BedMaterial::Clay), Some("minecraft:clay"));
+        assert_eq!(
+            material_id(BedMaterial::Cobble),
+            Some("minecraft:cobblestone")
+        );
+        assert_eq!(material_id(BedMaterial::Mud), Some("minecraft:mud"));
+        assert_eq!(material_id(BedMaterial::Moss), Some("minecraft:moss_block"));
+        assert_eq!(material_id(BedMaterial::Tuff), Some("minecraft:tuff"));
+        assert_eq!(material_id(BedMaterial::Salt), Some("minecraft:calcite"));
+        assert_eq!(
+            material_id(BedMaterial::Underwash),
+            Some("minecraft:coarse_dirt")
+        );
+    }
+
+    #[test]
+    fn surface_blocks_include_dirt_but_not_stone() {
+        assert!(SURFACE_BLOCKS.contains(&"minecraft:dirt"));
+        assert!(!SURFACE_BLOCKS.contains(&"minecraft:stone"));
+    }
+
+    #[test]
+    fn mode_follows_level_height() {
+        assert_eq!(mode_for_height(-64, 319), Mode::Gameplay);
+        assert_eq!(mode_for_height(-64, 447), Mode::Scientific);
+    }
+
+    #[test]
+    fn config_version_defaults_and_parses() {
+        let empty = DatapackEntry { values: vec![] };
+        assert_eq!(parse_version(&empty).unwrap(), GenVersion::V1DevW);
+
+        let explicit = DatapackEntry {
+            values: vec![(
+                "version".to_owned(),
+                DatapackValue::Text("v1-dev-w".to_owned()),
+            )],
+        };
+        assert_eq!(parse_version(&explicit).unwrap(), GenVersion::V1DevW);
+
+        let v1 = DatapackEntry {
+            values: vec![("version".to_owned(), DatapackValue::Text("v1".to_owned()))],
+        };
+        assert!(parse_version(&v1).is_err());
+
+        let unknown = DatapackEntry {
+            values: vec![("version".to_owned(), DatapackValue::Text("nope".to_owned()))],
+        };
+        assert!(parse_version(&unknown).is_err());
+    }
+
+    #[test]
+    fn incoming_top_only_predicts_river_receivers() {
+        let k = 9 * SIDE + 9;
+        let mut columns = [WaterColumn::default(); SIDE * SIDE];
+
+        // Tall fall from a river FallTop neighbour into our Plunge pool.
+        columns[k] = column(70, SurfaceKind::River, FlowClass::Plunge);
+        columns[side_index(k, 1, 0)] = column(75, SurfaceKind::River, FlowClass::FallTop);
+        assert_eq!(incoming_top(&columns, k), 74);
+
+        // A one-block river step needs the predicted upper source.
+        columns[side_index(k, 1, 0)] = column(71, SurfaceKind::River, FlowClass::Riffle);
+        assert_eq!(incoming_top(&columns, k), 70);
+
+        // A lake above is not a river receiver.
+        columns[side_index(k, 1, 0)] = column(75, SurfaceKind::Lake, FlowClass::FallTop);
+        assert_eq!(incoming_top(&columns, k), WaterColumn::NONE);
+
+        // A lower or equal river is not incoming.
+        columns[side_index(k, 1, 0)] = column(70, SurfaceKind::River, FlowClass::FallTop);
+        assert_eq!(incoming_top(&columns, k), WaterColumn::NONE);
+    }
+
+    #[test]
+    fn vv2_patch_noise_is_deterministic_and_covers_a_quarter_of_the_bank() {
+        for x in -40..40 {
+            for z in -40..40 {
+                assert_eq!(patch_noise(7, x, z), patch_noise(7, x, z));
+            }
+        }
+        assert_ne!(patch_noise(7, 3, 4), patch_noise(8, 3, 4));
+
+        let mut hits = 0_u32;
+        let mut total = 0_u32;
+        for x in -64..64 {
+            for z in -64..64 {
+                total += 1;
+                if patch_noise(42, x, z) >= ORDINARY_SHORE_THRESHOLD {
+                    hits += 1;
+                }
+            }
+        }
+        let coverage = f64::from(hits) / f64::from(total);
+        assert!(
+            (0.20..=0.35).contains(&coverage),
+            "ordinary shore coverage {coverage} out of 20..35 %"
+        );
+    }
+
+    fn river_column(bed_mat: BedMaterial, flow: FlowClass) -> WaterColumn {
+        WaterColumn {
+            body: WaterBody::River,
+            bed_mat,
+            shore_mat: bed_mat,
+            ..column(70, SurfaceKind::River, flow)
+        }
+    }
+
+    #[test]
+    fn vv2_bed_keeps_native_ground_and_prefers_gravel_in_riffles() {
+        let calm = river_column(BedMaterial::Sand, FlowClass::Calm);
+        let (mut natural, mut patched) = (0_u32, 0_u32);
+        for x in -48..48 {
+            for z in -48..48 {
+                match bed_material(11, x, z, &calm) {
+                    None => natural += 1,
+                    Some(material) => {
+                        assert!(matches!(
+                            material,
+                            BedMaterial::Sand | BedMaterial::Gravel | BedMaterial::Clay
+                        ));
+                        patched += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            natural > 0 && patched > 0,
+            "calm bed must mix ground and patches"
+        );
+
+        let riffle = river_column(BedMaterial::Gravel, FlowClass::Riffle);
+        let mut rocky = 0_u32;
+        for x in -48..48 {
+            for z in -48..48 {
+                if let Some(material) = bed_material(11, x, z, &riffle) {
+                    assert!(matches!(
+                        material,
+                        BedMaterial::Gravel | BedMaterial::Cobble
+                    ));
+                    rocky += 1;
+                }
+            }
+        }
+        assert!(
+            rocky > 96 * 96 * 70 / 100,
+            "riffle must be mostly gravel/cobble, got {rocky}"
+        );
+
+        let rapid = river_column(BedMaterial::Sand, FlowClass::Rapid);
+        for x in -16..16 {
+            for z in -16..16 {
+                if let Some(material) = bed_material(5, x, z, &rapid) {
+                    assert!(matches!(
+                        material,
+                        BedMaterial::Gravel | BedMaterial::Cobble
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vv2_special_materials_are_preserved() {
+        let cases = [
+            (
+                WaterBody::SaltLake,
+                SurfaceKind::SaltLake,
+                BedMaterial::Salt,
+            ),
+            (WaterBody::Swamp, SurfaceKind::Swamp, BedMaterial::Mud),
+            (WaterBody::Crater, SurfaceKind::Lake, BedMaterial::Tuff),
+            (WaterBody::Thermokarst, SurfaceKind::Lake, BedMaterial::Mud),
+        ];
+        for (body, kind, material) in cases {
+            let column = WaterColumn {
+                body,
+                bed_mat: material,
+                shore_mat: material,
+                ..column(70, kind, FlowClass::Calm)
+            };
+            for x in -12..12 {
+                for z in -12..12 {
+                    assert_eq!(bed_material(3, x, z, &column), Some(material));
+                }
+            }
+        }
+        // Солёное озеро с гравием (котловина) тоже не теряет свой материал.
+        let rocky_lake = WaterColumn {
+            body: WaterBody::HighlandLake,
+            bed_mat: BedMaterial::Gravel,
+            shore_mat: BedMaterial::Gravel,
+            ..column(90, SurfaceKind::Lake, FlowClass::Calm)
+        };
+        for x in -12..12 {
+            for z in -12..12 {
+                assert!(matches!(
+                    bed_material(3, x, z, &rocky_lake),
+                    None | Some(BedMaterial::Gravel | BedMaterial::Cobble)
+                ));
+            }
+        }
+    }
+}

@@ -114,7 +114,10 @@ impl Falls {
                 level = lip.down;
             }
             let d2 = (station - lip.at).powi(2) + cross * cross;
-            if d2 < lip.radius * lip.radius && level == lip.down {
+            // Допускаем уклон 1 блок на выходе из котла: если сегмент сразу
+            // за кромкой водопада уже снизился на блок, котёл и признак `Plunge`
+            // (нужный для завесы падающей воды в `hmod`) не должны пропадать.
+            if d2 < lip.radius * lip.radius && level <= lip.down && lip.down - level <= 1.0 {
                 let depth = ((lip.up - lip.down) / 3.).clamp(2., 8.)
                     * (1. - d2 / (lip.radius * lip.radius));
                 // A short intermediate tread can belong to a plunge basin and
@@ -148,6 +151,18 @@ pub struct ProfileSurvey {
     /// Horizontal arc length in blocks, split at both profile knots and the
     /// survey disk boundary. Order: calm, riffle, rapid, cascade.
     pub slope_length: [f64; 4],
+    /// ВО6: длина русел класса `braided` внутри диска (блоки).
+    pub braided_length: f64,
+    /// ВО6: число сегментов с изломом уклона «конус выноса» внутри диска.
+    pub fan_segments: usize,
+    /// ВО6: число дельтовых вееров на плите (хотя бы один рукав в диске).
+    pub delta_fans: usize,
+    /// ВО8: число вади (сухих русел) в диске.
+    pub wadi_reaches: usize,
+    /// ВО8: число солёных озёр на плитах диска.
+    pub salt_lakes: usize,
+    /// ВО8: число плай (`DryBasin`) на плитах диска.
+    pub dry_basins: usize,
 }
 
 fn disk_interval(
@@ -207,13 +222,25 @@ impl super::Generator {
         let mut levels = None;
         let l = self.params.block.l_blocks;
         let q = self.macro_point(center.x, center.z);
+        let mut seen_deltas = std::collections::BTreeSet::new();
         for i in 0..net.channels().reaches().len() {
+            let reach = &net.channels().reaches()[i];
             let segs = net.channels().reach_segments(i);
-            if net.channels().reaches()[i].kind != crate::channel::ReachKind::Channel
-                || !segs
-                    .iter()
-                    .any(|s| disk_interval(s.a.point, s.b.point, q, radius / l).is_some())
-            {
+            let in_disk = segs
+                .iter()
+                .any(|s| disk_interval(s.a.point, s.b.point, q, radius / l).is_some());
+            if !in_disk {
+                continue;
+            }
+            if reach.kind == crate::channel::ReachKind::Wadi {
+                out.wadi_reaches += 1;
+                continue;
+            }
+            if reach.kind == crate::channel::ReachKind::Delta {
+                seen_deltas.insert(reach.parent_reach);
+                continue;
+            }
+            if reach.kind != crate::channel::ReachKind::Channel {
                 continue;
             }
             let levels = match &levels {
@@ -232,8 +259,15 @@ impl super::Generator {
                     let portion = (hi.min((j + 1) as f64 / count as f64)
                         - lo.max(j as f64 / count as f64))
                     .max(0.);
-                    let class = p.classes[first + j].flow.code() as usize;
-                    out.slope_length[class] += length * portion;
+                    let class = p.classes[first + j];
+                    let seg_len = length * portion;
+                    out.slope_length[class.flow.code() as usize] += seg_len;
+                    if class.valley == ValleyClass::Braided {
+                        out.braided_length += seg_len;
+                    }
+                    if portion > 0. && p.fan.get(first + j).copied().unwrap_or(false) {
+                        out.fan_segments += 1;
+                    }
                 }
             }
             for lip in &p.falls.0 {
@@ -268,6 +302,14 @@ impl super::Generator {
                         hanging: lip.hanging,
                     });
                 }
+            }
+        }
+        out.delta_fans = seen_deltas.len();
+        for lake in net.lakes().lakes() {
+            match lake.kind {
+                crate::lake::LakeKind::SaltLake => out.salt_lakes += 1,
+                crate::lake::LakeKind::DryBasin => out.dry_basins += 1,
+                _ => {}
             }
         }
         Ok(out)
@@ -359,7 +401,7 @@ mod tests {
             crate::Generator::new(42, crate::Mode::Gameplay, crate::GenVersion::V1DevW).unwrap();
         let upper = g.water_column(-44565., 6791.);
         let lower = g.water_column(-44565., 6792.);
-        assert_eq!((upper.level, lower.level), (71, 68));
+        assert_eq!((upper.level, lower.level), (72, 69));
         assert_eq!(
             (upper.flow, lower.flow),
             (FlowClass::FallTop, FlowClass::Plunge)

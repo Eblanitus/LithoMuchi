@@ -1,0 +1,93 @@
+//! Litospherity native `.hmod` entry point for Horizon (docs/PLAN-HORIZON-PORT.md).
+//!
+//! Registers density function types `litospherity:field` and
+//! `litospherity:lava_aquifer` (I-1 `#18350`), the `litospherity:water`
+//! feature type (I-3 `#21364`), plus the `/litospherity` informational server
+//! command.
+
+pub mod density;
+pub mod flora;
+pub mod json;
+pub mod registry;
+pub mod water;
+
+use litho_core::{Mode, Params};
+use mod_api::{
+    self, Command, Flow, Hooks, RegisterCommandsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost, Text,
+};
+
+use crate::density::{DEFAULT_VERSION, FieldDensityType, LavaAquiferDensityType};
+
+/// Mod version matching `horizon-mod.toml`.
+pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Diagnostic line returned by `/litospherity`.
+pub fn info_line() -> String {
+    let gp = Params::defaults(DEFAULT_VERSION, Mode::Gameplay).params_hash();
+    let sc = Params::defaults(DEFAULT_VERSION, Mode::Scientific).params_hash();
+    format!(
+        "Litospherity {MOD_VERSION} | generator={} | params gameplay={gp:016x} scientific={sc:016x}",
+        DEFAULT_VERSION.as_str(),
+    )
+}
+
+#[derive(Default)]
+struct LitospherityMod;
+
+#[mod_api::horizon_mod]
+impl Hooks for LitospherityMod {
+    fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        registrar.register_density_function_type("field", FieldDensityType);
+        registrar.register_density_function_type("lava_aquifer", LavaAquiferDensityType);
+        let feature = water::WaterFeature::resolve(|id| registrar.block_key(id));
+        registrar.register_feature_type(water::FEATURE_NAME, water::config_fields(), feature);
+        registrar
+            .declare_biome_modifier("water", water::biome_modifier())
+            .expect("litospherity:water biome modifier");
+        let flora = flora::WaterFloraFeature::resolve(|id| registrar.block_key(id));
+        registrar.register_feature_type(flora::FEATURE_NAME, flora::config_fields(), flora);
+        registrar
+            .declare_biome_modifier("water_flora", flora::biome_modifier())
+            .expect("litospherity:water_flora biome modifier");
+    }
+
+    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        event.commands.push(Command::new("litospherity"));
+    }
+
+    fn run_mod_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut RunModCommandEvent<'_>,
+    ) -> Flow {
+        if event.command.literals.len() == 1 && event.command.literals[0] == "litospherity" {
+            let _ = host.commands().feedback(Text::literal(info_line()));
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use litho_core::GenVersion;
+
+    #[test]
+    fn info_line_contains_version_and_hashes() {
+        let line = info_line();
+        assert!(line.contains(MOD_VERSION), "{line}");
+        assert!(line.contains(GenVersion::V1DevW.as_str()), "{line}");
+        let gp = format!(
+            "{:016x}",
+            Params::defaults(GenVersion::V1DevW, Mode::Gameplay).params_hash()
+        );
+        let sc = format!(
+            "{:016x}",
+            Params::defaults(GenVersion::V1DevW, Mode::Scientific).params_hash()
+        );
+        assert!(line.contains(&gp), "{line}");
+        assert!(line.contains(&sc), "{line}");
+    }
+}

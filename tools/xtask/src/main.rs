@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use litho_core::height::SEA_LEVEL;
 use litho_core::{GenVersion, Mode, Params};
@@ -527,6 +528,220 @@ fn cmd_bundle_check(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------- Horizon .hmod (Г2–Г3)
+
+fn hmod_dir() -> PathBuf {
+    repo_dir().join("hmod")
+}
+
+fn copy_litho_core_for_hmod(dst: &Path) -> Result<usize, String> {
+    reset_dir(dst)?;
+    let src_root = repo_dir().join("crates/litho-core");
+    fs::copy(src_root.join("Cargo.toml"), dst.join("Cargo.toml"))
+        .map_err(|e| format!("копия Cargo.toml: {e}"))?;
+    let count = copy_dir(&src_root.join("src"), &dst.join("src"))?;
+    Ok(count + 1)
+}
+
+fn collect_tree_bytes(base: &Path, rel: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let full = base.join(rel);
+    let entries = fs::read_dir(&full).map_err(|e| format!("не читаю {}: {e}", full.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "target" || name == ".git" || name.ends_with(".rs.bk") {
+            continue;
+        }
+        let child_rel = rel.join(&name);
+        let child_full = entry.path();
+        if child_full.is_dir() {
+            collect_tree_bytes(base, &child_rel, out)?;
+        } else {
+            let key = child_rel.to_string_lossy().replace('\\', "/");
+            let bytes = fs::read(&child_full)
+                .map_err(|e| format!("не читаю {}: {e}", child_full.display()))?;
+            out.insert(key, bytes);
+        }
+    }
+    Ok(())
+}
+
+fn collect_core_snapshot(base: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut map = BTreeMap::new();
+    let cargo = base.join("Cargo.toml");
+    map.insert(
+        "Cargo.toml".to_string(),
+        fs::read(&cargo).map_err(|e| format!("не читаю {}: {e}", cargo.display()))?,
+    );
+    collect_tree_bytes(base, Path::new("src"), &mut map)?;
+    Ok(map)
+}
+
+fn fnv1a_tree_hash(files: &BTreeMap<String, Vec<u8>>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (name, bytes) in files {
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xfe;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn check_hmod_src_extensions(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("не читаю {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            check_hmod_src_extensions(&path)?;
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !(name.ends_with(".rs") || name.ends_with(".toml")) {
+                return Err(format!(
+                    "недопустимый файл в hmod/src/ (horizon-mod-package допускает только .rs и .toml): {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_arg(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    if let Some(pair) = args.windows(2).find(|pair| pair[0] == flag) {
+        return Ok(Some(pair[1].clone()));
+    }
+    if args.last().map(String::as_str) == Some(flag) {
+        return Err(format!("{flag} требует значение"));
+    }
+    Ok(None)
+}
+
+fn run_hmod_resources(server_jar: &Path, out: &Path, version: GenVersion) -> Result<(), String> {
+    let script = repo_dir().join("tools/hmod_resources.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let status = Command::new(python)
+        .arg(&script)
+        .arg(server_jar)
+        .arg(out)
+        .arg("--version")
+        .arg(version.as_str())
+        .status()
+        .map_err(|e| format!("не удалось запустить {python} {}: {e}", script.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "tools/hmod_resources.py завершился с кодом {status}"
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_hmod(args: &[String]) -> Result<(), String> {
+    let out = match find_arg(args, "--out")? {
+        Some(path) => PathBuf::from(path),
+        None => hmod_dir(),
+    };
+    let version = match find_arg(args, "--version")? {
+        Some(v) => GenVersion::parse(&v).ok_or_else(|| format!("неизвестная версия {v}"))?,
+        None => GenVersion::V1DevW,
+    };
+    let core_dst = out.join("src/litho_core");
+    let copied = copy_litho_core_for_hmod(&core_dst)?;
+    let snapshot = collect_core_snapshot(&core_dst)?;
+    let core_hash = fnv1a_tree_hash(&snapshot);
+
+    if let Some(jar) = find_arg(args, "--server-jar")? {
+        run_hmod_resources(Path::new(&jar), &out, version)?;
+    }
+
+    cmd_hmod_check_dir(&out, false)?;
+    println!(
+        "hmod подготовлен: {} (litho-core: {} файлов, fnv1a={core_hash:016x}, version={})",
+        out.display(),
+        copied,
+        version.as_str()
+    );
+    Ok(())
+}
+
+fn cmd_hmod_check_dir(dir: &Path, require_data: bool) -> Result<(), String> {
+    for rel in ["horizon-mod.toml", "Cargo.toml", "src/lib.rs"] {
+        if !dir.join(rel).is_file() {
+            return Err(format!("в {} нет {rel}", dir.display()));
+        }
+    }
+    let expected = collect_core_snapshot(&repo_dir().join("crates/litho-core"))?;
+    let actual = collect_core_snapshot(&dir.join("src/litho_core"))?;
+    if expected != actual {
+        return Err("hmod/src/litho_core не совпадает побайтово с crates/litho-core".into());
+    }
+    check_hmod_src_extensions(&dir.join("src"))?;
+
+    // Правило раздела 1 (ГА-3): ни одного переопределения minecraft:overworld/*
+    let forbidden_mc_df = dir.join("data/minecraft/worldgen/density_function");
+    if forbidden_mc_df.exists() {
+        return Err(format!(
+            "запрещённое переопределение ванильных функций плотности: {}",
+            forbidden_mc_df.display()
+        ));
+    }
+
+    let data_dir = dir.join("data");
+    if require_data || data_dir.exists() {
+        for rel in [
+            "data/litospherity/worldgen/world_preset/gameplay.json",
+            "data/litospherity/worldgen/world_preset/scientific.json",
+            "data/litospherity/worldgen/noise_settings/gameplay.json",
+            "data/litospherity/worldgen/noise_settings/scientific.json",
+            "data/litospherity/dimension_type/scientific.json",
+            "data/minecraft/tags/worldgen/world_preset/normal.json",
+            "assets/litospherity/lang/en_us.json",
+            "assets/litospherity/lang/ru_ru.json",
+        ] {
+            if !dir.join(rel).is_file() {
+                return Err(format!("в {} нет обязательного ресурса {rel}", dir.display()));
+            }
+        }
+        // Вода (`litospherity:water`, I-3 `#21364`) входит в обычную сборку
+        // .hmod; строгий ресурсный режим требует её файлы данных.
+        if require_data {
+            for rel in [
+                "data/litospherity/worldgen/feature/water.json",
+                "data/litospherity/worldgen/placed_feature/water.json",
+            ] {
+                if !dir.join(rel).is_file() {
+                    return Err(format!("в {} нет обязательного ресурса {rel}", dir.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_hmod_check(args: &[String]) -> Result<(), String> {
+    let dir = match find_arg(args, "--out")? {
+        Some(path) => PathBuf::from(path),
+        None => hmod_dir(),
+    };
+    let require_data = args.iter().any(|a| a == "--require-data");
+    cmd_hmod_check_dir(&dir, require_data)?;
+    let hash = fnv1a_tree_hash(&collect_core_snapshot(&dir.join("src/litho_core"))?);
+    println!("hmod-check OK: {} (litho-core fnv1a={hash:016x})", dir.display());
+    Ok(())
+}
+
 fn out_arg(args: &[String]) -> Result<PathBuf, String> {
     for pair in args.windows(2) {
         if pair[0] == "--out" {
@@ -555,6 +770,10 @@ fn usage() -> &'static str {
      pack  [--out ПАПКА]           v0 + v1-dev: 2 режима каждый, и smoke\n\
      bundle [--out ПАПКА]          бандл нативного мода из шаблонов mod/\n\
      bundle-check [--out ПАПКА]    жёсткая проверка бандла (используется в CI)\n\
+     hmod [--out ПАПКА] [--server-jar JAR] [--version V]\n\
+                                   копия litho-core в hmod/src/litho_core и data/ из server.jar\n\
+     hmod-check [--out ПАПКА] [--require-data]\n\
+                                   проверка копии litho-core, расширений src/ и изоляции data/\n\
      help                          эта справка\n"
 }
 
@@ -566,6 +785,8 @@ fn main() -> Result<(), String> {
         Some("pack") => cmd_pack(&out_arg(&args[1..])?)?,
         Some("bundle") => cmd_bundle(&out_arg(&args[1..])?)?,
         Some("bundle-check") => cmd_bundle_check(&out_arg(&args[1..])?)?,
+        Some("hmod") => cmd_hmod(&args[1..])?,
+        Some("hmod-check") => cmd_hmod_check(&args[1..])?,
         Some("help") | Some("--help") | Some("-h") | None => print!("{text}", text = usage()),
         Some(other) => return Err(format!("неизвестная команда '{other}'")),
     }

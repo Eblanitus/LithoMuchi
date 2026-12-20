@@ -1,23 +1,35 @@
-# Litospherity: перенос мода на новый Horizon (.hmod) и воды из Java в Horizon
+# Litospherity: перенос мода и воды на новый Horizon (.hmod)
 
-**Статус: план, 2026-11-18. Код не написан. Перенос отложен до I-1 (Д-131).** Порядок от автора:
-сначала вода выше моря делается на Fabric по [PLAN-WATER-FABRIC.md](PLAN-WATER-FABRIC.md), потом мод и
-вода переносятся в Horizon.
+**Статус: основной действующий план интеграции (обновлено 2026-12-19, Д-146–Д-147).**
+**Прогресс на 2026-12-19:** Г1 готов (`HORIZON-SDK-NOTES.md`); Г2–Г5 готовы и проверены на
+опубликованном SDK `sdk-7ec3f5b46c2cd06bff377e8080bffef3e7edff19` (Nightly 2026-12-13, Rust 1.99.1):
+`fmt`/`clippy -D warnings`/`cargo test` (10/10, включая 5000-точечный побитный паритет обоих режимов и
+тесты воды) проходят, `cargo horizon-mod check/build` и упаковка `.hmod` проходят. Г5 включён в обычную
+сборку: Cargo-фича `dev-water` снята, `tools/hmod_resources.py` по умолчанию генерирует
+`data/litospherity/worldgen/feature/water.json` и `placed_feature/water.json`, а `litospherity:water`
+регистрируется всегда (I-3 `#21364` есть в SDK). Г7 CI написан (`.github/workflows/hmod.yml`).
+Осталось: ручной in-game прогон ГА-1 (вода только в ближних чанках по Д-147) и Г6 (LOD/лава,
+I-4 `#19038`) ждёт `FluidPicker`. Автор отказался от дальнейшей разработки на Java / Fabric
+(`Д-146`): Java-версия заморожена, а ядро `litho-core` (включая воду `v1-dev-w` из
+[PLAN-WATER-UPDATE.md](PLAN-WATER-UPDATE.md)) переносится напрямую в новый Horizon `.hmod`.
 
-> **Решение автора 2026-11-18 (Д-131).** На новом API Horizon сейчас не переходим: без своего узла графа
-> плотности (I-1) мир там выйдет хуже, чем на пине `66f3981` и на Fabric (раздел 2). Horizon остаётся на
-> пине `66f3981`, вода делается на Fabric, автор отправляет issue I-1 сейчас. Шаги Г1–Г8 начинаются,
-> когда I-1 выйдет в Nightly. Путь Б — только резерв, если I-1 откажут.
+> **Решение автора 2026-12-13 (Д-146, меняет Д-131).** На Java/Fabric больше ничего не делаем.
+> Перенос мода на `.hmod` становится главным направлением. В `main` Horizon (`horizon-rust/horizon`)
+> уже влиты `I-1` (`#18350`) и `I-3` (`#21364`), что закрывает рельеф, биомы и воду в чанках.
+> 2026-12-19 мод переключён на опубликованный SDK `sdk-7ec3f5b46c` (Nightly 2026-12-13) с обоими API;
+> локальный `developer-install` больше не нужен. Путь Б (`ChunkGenerator`) не нужен.
 
 Рамки:
-- Ядро `litho-core` общее и одно. На обеих платформах один сид и режим дают одинаковые поля и уровни
-  воды бит в бит. Платформенный код только вызывает ядро.
-- Цель — Nightly `nightly-source/2026-11-18-0b14f8a` (Horizon `0b14f8acfd97…`, horizon-mixins
-  `e59da9094f0c…`, Rust 1.99.1). Если к старту выйдет новее, берётся последний Nightly с SDK, и
-  факты раздела 1 сверяются заново (шаг Г1).
+- Ядро `litho-core` одно, целевая версия генератора для `.hmod` — **`v1-dev-w`** (водное обновление:
+  ВО0–ВО3, ВО4, ВО5, ВО7 уже в `litho-core`). Код `.hmod` только вызывает ядро.
+- Цель по SDK — опубликованный `sdk-7ec3f5b46c` (Nightly 2026-12-13), включающий коммиты после
+  `2026-12-10`; шаг достигнут, на нём закреплены `hmod/*` (факты раздела 1 при старте Г1 сверяются с
+  актуальным SDK; в `main` Horizon идёт активный порт 26.4 — см. риски).
 - Старая линия (пин `66f3981`, `.hnmod`, миры `v1-dev`) не трогается, пока автор её не закроет.
   Миры старого мода на новый Horizon не переносятся (новый мод = новые миры, раздел 7).
-- Свои блоки не добавляем. Пещеры не трогаем, кроме затычек под водой (как на Fabric).
+- Папка `fabric/` и `crates/litho-ffi` заморожены и не развиваются (Д-146); `crates/litho-core`
+  продолжает проверяться в CI через `litho-sandbox` и тесты ядра.
+- Свои блоки не добавляем. Пещеры не трогаем, кроме затычек под водой.
 
 ## 1. Что изменилось в Horizon (проверено по SDK 0b14f8a)
 
@@ -64,65 +76,62 @@
 (`mod_terrain`). Значит: рельеф, заданный через граф плотности, в дали виден; рельеф своего
 `ChunkGenerator` — нет (даль покажет рельеф `noise_settings`). Вода в дали — только из fluid picker.
 
-**horizon#16424 не исправлен на 0b14f8a:** `noise_based.rs:274–276` по-прежнему пробует picker в
-`[0, i32::MAX, 0]` и `[±i32::MAX…]`, быстрый путь `skip_above_y` на месте. По git-логу main коммитов
-по #16424 нет. Это важно только для воды в дали (раздел 3, I-4).
+**horizon#16424 (актуально на 2026-12-13):** в `main` Horizon (`aquifer/noise_based.rs`) пробы
+`[0, i32::MAX, 0]` / `[±i32::MAX…]` и `skip_above_y` всё ещё на месте. Открытый PR `horizon#19038`
+чинит по-колонковый опрос и верхнюю границу воды в `lod_grid`, но пока **не влит**.
 
 ## 2. Выбор пути
 
-**Путь А (основной): поля через граф плотности, как на Fabric.** На Fabric поля идут через свой тип
-функции плотности `litospherity:field` (Ф3, `tools/fabric_resources.py`). На Horizon нужен тот же тип
-через мод-API (issue I-1). Тогда:
-- JSON `data/` один и тот же на обеих платформах (генерирует `tools/fabric_resources.py`);
-- 3D-форма рельефа (ванильный `jaggedness`, Д-117), шумовые пещеры, высота структур — те же, что на Fabric;
-- дальний LOD Horizon видит наш рельеф (он читает тот же граф).
+**Путь А (основной и принятый): поля через граф плотности.** На Fabric этот подход уже доказал
+совпадение с ядром (`litospherity:field`). На Horizon то же самое даёт `register_density_function_type`
+(`#18350`, **I-1** — влит `2026-11-19`, есть в SDK `7ec3f5b46c`). Тогда:
+- JSON `data/` генерируются `tools/fabric_resources.py` (переименуем/обобщим для `.hmod`);
+- 3D-форма рельефа (ванильный `jaggedness`, Д-117), шумовые пещеры, высота структур — нативные;
+- дальний LOD Horizon видит наш рельеф (плюс влит фикс ступенек `#21335` от `2026-12-11` и выбор
+  центра спавна `#21925` от `2026-12-12`).
 
-**Путь Б (резерв, Д-131): свой `ChunkGenerator` + `BiomeSource`.** Работает на 0b14f8a без новых
-хуков, вода выше моря и лава у стыков в нём ставятся прямо в `build_terrain`. Но игра по-прежнему
-считает рельеф по графу `noise_settings`, а наш генератор для неё — чёрный ящик. Отсюда:
-- **даль LOD** покажет рельеф `noise_settings`, не наш (раздел 1) — научный режим теряет смысл
-  (без дальнего вида он не нужен, слова автора 2026-11-15). Свой LOD через API не нарисовать:
-  `submit_custom_geometry` даёт ~4096 квадов за кадр, функции дали в `vanillagen` не замещаются;
-- **структуры и точка спавна** берут высоту из графа (`getBaseHeight`, `surface_sample`), не нашу, —
-  висят или тонут. У `ChunkGenerator` API нет метода «высота колонки», как в Java;
-- **шумовые пещеры** («сыр», «спагетти», «лапша», столбы) — часть `final_density`, их не будет;
-  карверы (червяки, каньоны) останутся. Вызвать ванильную формулу из генератора API не даёт;
-- **3D-форма рельефа** (ванильный `jaggedness`, нависания) пропадёт;
-- **мир не совпадёт с Fabric**, пока Fabric не перевести на такой же свой генератор.
-LOD, структуры и спавн — дыры молодого API (их можно попросить: «генератор мода отдаёт колонку для
-LOD и высоту для структур»); пещеры и форма гор — цена своего генератора на любой платформе. Путь А
-не имеет ни одной из этих проблем. Брать путь Б, только если I-1 откажут.
+**Путь Б (резерв, Д-131): свой `ChunkGenerator` + `BiomeSource`** — **не требуется**, так как I-1 влит.
+Также отпадает потребность в перенесении миров с Fabric (Java-линия заморожена Д-146).
 
 **Форк Sunrise** не рассматриваем: тот же 26.3, но другой мод-API и меньшая аудитория.
 
-## 3. Вода на Horizon: тот же механизм, что выберет Fabric
+## 3. Вода на Horizon: единая фича на `RAW_GENERATION`
 
-На Fabric (PLAN-WATER-FABRIC, раздел 3) вода ставится **заливкой по колонкам сразу после шумовой
-заливки** (шаг NOISE) и **герметизацией после карверов** (фича RAW_GENERATION). Запасной путь Fabric —
-всё в фиче на шаге FEATURES. Horizon повторяет тот путь, который победит в Ф6-В0, иначе блоки разойдутся.
+В [PLAN-WATER-UPDATE.md](PLAN-WATER-UPDATE.md) (§8.2, Д-124) вся постановка воды выше моря
+(`v1-dev-w`: вода, дно `bed_mat`, берега `shore_mat`, водопады, зачистка нависаний, затычки пещер и
+герметизация) уже переведена в одну фичу на шаге `RAW_GENERATION`, без правки шумовой заливки.
+Поэтому **отдельный хук после заливки шума (прежний I-2) не нужен**: достаточно **I-3**
+(`register_feature_type`, влит в `main` Horizon `2026-12-10` в PR `#21364`).
 
-| Что | Fabric | Horizon (нужно) |
+| Что | Как на Horizon (`.hmod`) | Статус на 2026-12-19 |
 |---|---|---|
-| Уровень и дно по колонке | `litho_water_batch` (FFI) | `Generator::water_column` напрямую из ядра (тот же код) |
-| Заливка после шума | миксин `NoiseFillMixin` | хук «после заливки шума» — **I-2** |
-| Герметизация после карверов | фича `litospherity:water_seal` | свой тип фичи или хук после карверов — **I-3** |
-| Вода в дальнем LOD | Distant Horizons строит из того же шага | fluid picker по колонке + починка #16424 — **I-4** |
-| Лава ниже −54 только у стыков (Д-098) | миксин на `createFluidPicker` | тот же **I-4** (picker отдаёт и лаву) |
-| Лава аквиферов (Д-097) | `aquifers.lava` → `litospherity:lava_aquifer` | тот же JSON через **I-1** |
+| Уровень, дно, материалы по колонке | `Generator::water_column` / `water_batch2` прямо из `litho-core` | Готово в ядре (`v1-dev-w`) |
+| Постановка воды, берегов и герметизация | `register_feature_type` (`litospherity:water` на `RAW_GENERATION`) — **I-3** | Влит (`#21364`), есть в SDK `7ec3f5b46c`; включён в обычную сборку (Г5) |
+| Вода в дальнем LOD (выше 64) | `FluidPicker` по колонке + починка `#16424` (`#19038`) — **I-4** | `#19038` открыт, API для `FluidPicker` нет |
+| Лава ниже −54 только у стыков (Д-098) | Тот же **I-4** (`GlobalFluidPicker::compute`) | Ждём API / `#[replaceable]` |
+| Лава аквиферов (Д-097) | `aquifers.lava` → `litospherity:lava_aquifer` через **I-1** | Влит (`#18350`), есть в SDK `7ec3f5b46c` |
 
-Без I-4 вода в ближних чанках будет, а в дали её не будет (сейчас даль режет воду выше 64, #16424 п. 3).
-Это допустимо как промежуточное состояние, но не как выпуск: автор решает (раздел 7).
+*Ограничения `#21364` сейчас:* `FeatureContext::dimension()` и `biome()` пока не бэкятся (отдают `None`),
+`set_block` работает с флагами `NEIGHBORS | CLIENTS` (пост-обработка тиков жидкости не ставится). Для
+различения `gameplay` / `scientific` в фиче достаточно передавать режим через конфиг фичи или
+проверять `max_y()`.
+
+Без **I-4** вода в ближних чанках будет полностью, а в дальнем LOD выше `y = 64` реки и озёра не
+отобразятся. Решением **Д-147 (2026-12-19)** первая `.hmod`-версия выпускается именно в таком виде:
+вода только в ближних чанках, дальний LOD — после I-4.
 
 ## 4. Шаги
 
-Оценки грубые, в днях кодера. Все шаги начинаются после Г0 (Д-131).
+Оценки грубые, в днях кодера.
 
-### Г0. Предусловия (автор)
+### Г0. Предусловия (автор / мейнтейнеры Horizon)
 
-- На Fabric закрыты Ф6-В1…В5 (CI зелёный, `water-leaks` 0 нарушений) и ФА-В1 автора. Хеш параметров
-  `v1-dev-r2` записан в `docs/DECISIONS.md` и больше не меняется без новой версии.
-- **I-1 вышел в Nightly** (без него перенос не начинается, Д-131). Автор отправил I-1 сразу, а I-2…I-4 —
-  после ответа на I-1; номера issue записаны в этот файл.
+- В `litho-core` зафиксирована целевая версия `v1-dev-w` (ВО0–ВО3, ВО4, ВО5, ВО7 уже в `main`; доработка
+  ВО6/ВО8/ВО9 может идти параллельно с портом или после Г5). От ожидания Fabric шаг Г0 освобождён (Д-146).
+- **Свежий Nightly/SDK с I-3 (`#21364`): выполнено.** Опубликован
+  `sdk-7ec3f5b46c2cd06bff377e8080bffef3e7edff19` (Nightly 2026-12-13, `game = "26.3"`,
+  `mixins = "e59da90"`, `rust = "1.99.1"`); в `sdk.json` есть
+  `handle:Registrar::register_feature_type`. Пин `hmod_*` переключён 2026-12-19.
 
 ### Г1. Спайк SDK (кодер, ~1 день)
 
@@ -160,38 +169,48 @@ hmod/
 
 ### Г3. Ресурсы: пресеты и `noise_settings` (кодер, ~1 день)
 
-- `tools/fabric_resources.py` делается общим: второй выход `--horizon <out>` пишет то же дерево в
-  `hmod/data/`. JSON одинаковы на обеих платформах, кроме различий формата, которые найдёт Г1.
+- `tools/fabric_resources.py` (или выделенный общий генератор `data/` для `.hmod`) пишет дерево в
+  `hmod/data/`.
 - Содержимое: `worldgen/world_preset/litospherity/{gameplay,scientific}.json` +
   `tags/worldgen/world_preset/normal.json`; `worldgen/noise_settings/litospherity/*`; свои
   `worldgen/density_function/litospherity/<режим>/*` вместо переопределения `minecraft:overworld/*`;
+  маска `calm` для `overworld/base_3d_noise` (или нативный эквивалент для своих `noise_settings` без порчи ванильных миров);
   свой `dimension_type` научного режима (высота 512, Д-113).
-- Пресеты сразу на `v1-dev-r2` (как на Fabric, решение автора 2026-11-18, п. 2). Других типов мира нет.
-- Файлы Mojang в git не кладутся: берутся из `server.jar` при упаковке (как сейчас для Fabric).
-- **Готово, если** оба пресета видны в «Типе мира» и мир создаётся (пока с заглушкой полей: до I-1
-  узел `litospherity:field` неизвестен — проверять с ванильным `noise` на его месте).
+- Пресеты сразу на **`v1-dev-w`** (решение Д-146). Других типов мира нет.
+- Файлы Mojang в git не кладутся: берутся из `server.jar` при упаковке (как было для Fabric).
+- **Готово, если** оба пресета видны в «Типе мира» и мир создаётся.
 
-### Г4. Поля и лава аквиферов через I-1 (кодер, ~3 дня, после влива I-1)
+### Г4. Поля и лава аквиферов через I-1 (кодер, ~3 дня)
 
-- Зарегистрировать тип `litospherity:field` (параметр `field`: c/e/w/t/h/pv/offset/factor/…) и
+- Зарегистрировать тип `litospherity:field` (параметр `field`: c/e/w/t/h/pv/offset/factor/calm/…) и
   `litospherity:lava_aquifer`. Реализация зовёт `Generator` ядра пакетом по колонке и кэширует по чанку,
   как `LithoNoise::add_to_volume` в `mod/glue/litospherity_glue.rs.in` сейчас. Вызов на каждый блок запрещён.
-- Генераторы по `(сид, версия, режим)` — общий реестр, как в старом клее (`generator_for`).
+- Генераторы по `(сид, версия, режим)` — общий реестр (ленивая инициализация по сиду, т.к. сид в `#18350`
+  приходит в `sample`/`fill`).
 - **Готово, если:**
-  - тест Rust: значения поля через путь мода совпадают с `litho-ffi` и `golden/` побитно на 5000 точках
-    обоих режимов (как паритет Ф4);
-  - мир каждого режима в игре совпадает с Fabric по тем же координатам (`litho-sandbox water-points` даёт
-    точки, автор сравнивает в ГА-1);
+  - тест Rust: значения поля через путь мода совпадают с эталоном `litho-core` и `golden/` побитно на 5000 точках
+    обоих режимов;
   - время чанка не хуже старого `.hnmod` на пине 66f3981 больше чем на 15 %.
 
-### Г5. Вода в чанках через I-2 и I-3 (кодер, ~3 дня, после влива I-2/I-3)
+### Г5. Вода в чанках через I-3 (кодер, ~3 дня) — ВЫПОЛНЕНО на SDK `7ec3f5b46c`
 
-- Порт `LithoWater` и `WaterSealFeature` с Fabric на Rust мода: та же логика, тот же
-  `Generator::water_column`, те же затычки и ступени (статичный перекат или «живые» — как решил Ф6-В6).
-- Если Fabric выбрал запасной путь (всё на FEATURES), то и здесь всё в I-3, без I-2.
-- **Готово, если** на headless-сервере (или в мире автора, если Г1 сказал «нет») метрики PLAN-WATER-FABRIC
-  Ф6-В5 проходят с теми же порогами: протечки 0, сухие русла ≤ 1 %, заделки ≤ 2 на чанк, рост текущей
-  воды ≤ 5 %; и уровни воды в колонках совпадают с Fabric побитно (`water_column` один и тот же).
+- Перенос логики воды `v1-dev-w` (аналог `LithoWaterFeature` из `fabric/`): один вызов `litho-core` на
+  чанк (18×18 колонок) в фиче `litospherity:water` на шаге `RAW_GENERATION`: заливка, чистка нависаний,
+  дно, берега, водопады, затычки пещер и герметизация. Отдельный I-2 не нужен.
+- **Статус (2026-12-19).** Порт включён в обычную сборку: `hmod/src/water.rs` (18×18 колонок,
+  `SEA_LEVEL=63`, дно, герметизация, пляж, водопады, режим — по `max_y()`; `WaterColumn::default()` =
+  сухо), данные `feature/water.json` + `placed_feature/water.json` генерит `tools/hmod_resources.py`
+  **по умолчанию**, biome modifier (`#minecraft:is_overworld`, `raw_generation`) объявляется в коде.
+  Cargo-фича `dev-water` снята (`hmod/Cargo.toml`, `hmod/src/lib.rs`): `litospherity:water`
+  регистрируется всегда, т.к. в SDK `7ec3f5b46c` есть `register_feature_type` (I-3 `#21364`).
+  Проверено: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release`
+  10/10 (вкл. 5000-точечный паритет и тесты воды), `cargo horizon-mod check/build` и
+  `hmod-check --require-data`. Остался ручной in-game прогон ГА-1. Известные отклонения: модификатор
+  действует на все миры (ванильные получат gameplay-режим, т.к. `dimension()` не бэкенд), статическая
+  river-маска и postprocess-метки Fabric не перенесены; в дальнем LOD выше `y = 64` воды нет до I-4
+  (принято Д-147).
+- **Готово, если** в игре и на headless-сервере (если Г1 сказал «да») проходят пороги `PLAN-WATER-UPDATE`
+  (протечки 0, сухие русла ≤ 1 %, заделки ≤ 1 на чанк, `calm_fit` ≥ 95 %), и уровни воды совпадают с `litho-core`.
 
 ### Г6. Вода и лава в дали через I-4 (кодер, ~2 дня, после влива I-4)
 
@@ -207,11 +226,11 @@ hmod/
    хеш `crates/litho-core`.
 2. `sdk-check`: ставит `cargo-horizon-mod`, тянет SDK по пину (Linux-срез `api`, ~30 МБ), запускает
    `cargo horizon-mod check` в `hmod/`. Кэш SDK по коммиту.
-3. `parity`: Rust 1.99.1 (как у лаунчера); тест сравнивает поля и `water_column` пути мода с `litho-ffi`
-   и `golden/` побитно. Это главная проверка «ядро одно».
+3. `parity`: Rust тулчейна лаунчера; тест сравнивает поля и `water_column` пути `.hmod` с `litho-core`
+   и `golden/` побитно.
 4. `package`: собирает `.hmod`, артефакт `litospherity-hmod`.
 5. `headless` (если Г1 сказал «да»): `horizon-launcher native-build --server-output`, сервер
-   генерирует окна вокруг `water-points` обоих режимов, считает метрики Г5. Порог провала — как на Fabric.
+   генерирует окна вокруг `water-points` обоих режимов, считает метрики Г5. Порог провала — как в `PLAN-WATER-UPDATE`.
 6. `fits-next` (раз в сутки, не блокирует): `cargo horizon-mod fits --build <последний Nightly>` — ранний
    сигнал, что новая сборка Horizon ломает мод. Для мода с `[native]` команда отвечает «не применимо»;
    тогда job пробует собрать мод против нового SDK и пишет результат в отчёт.
@@ -221,125 +240,51 @@ hmod/
 ### Г8. Проверки автора
 
 - **ГА-1.** Новый мир каждого режима на свежем Nightly с `.hmod`: «Тип мира» → Litospherity, сид 42.
-  Сравнить 3–5 точек из `water-points` с тем же сидом на Fabric: рельеф, биом, вода.
-- **ГА-2.** Полёт вдоль горной реки с LOD 512 (`docs/CHECKLIST-LOD-512.md`): видна ли вода в дали, TPS.
+  Сравнить 3–5 точек из `water-points` с ожиданием `litho-sandbox`: рельеф, биом, вода.
+- **ГА-2.** Полёт вдоль горной реки с LOD 512 (`docs/CHECKLIST-LOD-512.md`): видна ли вода в дали (после I-4), TPS.
 - **ГА-3.** Ванильный мир с установленным модом остаётся ванильным.
 
-## 5. Тексты issue для Horizon (отправляет автор)
+## 5. Статус запросов и issue для Horizon (обновлено 2026-12-13)
 
-Заголовки в формате команды Horizon «mod API: …». Issue подаются в `horizon-rust/horizon`, а PR с кодом
-мод-API с 15.11.2026 идут в форк `arismoko/horizon` (решение проекта, комментарий в horizon#13637). Там же
-видно: мейнтейнеры за API вместо правки исходников (мод horizon-mods#474 отклонён за переписывание
-исходников при сборке); свои типы фич (I-3) просит и порт Biomes O' Plenty. Отправлять по одному, I-1 первым: без него остальное
-не нужно. Тексты на английском, готовы к копированию. Номера после отправки вписать сюда.
-
-Похожие запросы других (проверено 2026-11-18):
-- I-1: horizon#12432 (порт Tectonic: 29 своих density functions на Java), horizon#13637 (TerraForged).
-  Сослаться на них комментарием в #18281.
-- I-3: отдельного issue нет; Biomes O' Plenty просит то же в #13637. Близкое: horizon#18285 (свои типы модификаторов биомов).
-- I-4: уже есть horizon#16424 → отдельный issue не слать, написать комментарий туда.
-- Путь Б: высоту структур на своём рельефе даёт PR horizon#17596 (Logic-tec, открыт). LOD от мода был в старом API
-  (хук `native_lod_column`, horizon#14643), в SDK 0b14f8a его нет; при пути Б просить вернуть, со ссылкой на #14643.
-
-### I-1. mod API: custom density function types for worldgen
-
-**Отправлен 2026-11-18: horizon#18281.**
-
-**Ответ 2026-11-19:** мейнтейнер (NikitaMGrimm) взял задачу, реализация в PR horizon#18350:
-`registrar.register_density_function_type("field", T)`, узел `{"type": "litospherity:field", ...}` в любом JSON
-плотности; его читают заливка чанка, дальний LOD, высота структур, климат и биомы, спавн, аквиферы. Трейт:
-`decode(json)`, `range()`, `varies_with_y()`, `sample(pos, seed)`, `fill(origin, step, count, seed, out)` (y быстрее
-всего, потом x, потом z). Сид приходит в каждом вызове, не при `decode`; узел не может брать другие функции плотности
-на вход (нам не нужно). Только нативные моды. Для Г4 это ровно то, что нужно; режим передаём аргументом JSON
-(`"mode"`), а не через высоту мира, как на Fabric.
-
-> **Use case.** Litospherity is a world-generation mod: tectonic plates drive continentalness, erosion,
-> ridges, temperature, humidity and the terrain offset/factor of the Overworld router. On pin 66f3981 we
-> did this with a cancellable HEAD mixin on `horizon_core::density::graph::seeded::SeededContext::noise`.
-> On 0b14f8a that target is below the game crate and not in `functions.json`, and our `Noise` impl cannot
-> live in a mod crate (it may not depend on `horizon-core`).
->
-> **Ask.** A registrar method like NeoForge/Fabric's `Registries.DENSITY_FUNCTION_TYPE`:
-> `registrar.register_density_function_type("field", impl DensityFunctionType)` so that a data pack node
-> `{"type": "mymod:field", ...}` compiles to the mod's sampler. We need: the node's JSON arguments, the
-> world seed at compile time, `min_value`/`max_value`, a per-point `compute(x, y, z) -> f64`, and a batched
-> column/volume fill (like `Noise::add_to_volume`) so the router does not call the mod per block. It must
-> run on worldgen worker threads **and in the far-terrain sampler (`lod_grid`)**, which evaluates the same
-> router.
->
-> **Why not a marker.** `#[replaceable]` on `SeededContext::noise` alone does not help: the helper must
-> return `Arc<dyn horizon_core::noise::Noise>`, which a mod crate cannot implement.
->
-> Not only us: TerraForged-Horizon registers its own density nodes (`reterraforged:cell`, `reterraforged:noise`,
-> `reterraforged:clamp_to_nearest_unit`) through a mixin on the density registry (its
-> docs/horizon/host-density-registry.md), so it hits the same wall on the new SDK.
-> Related: #13637 (opt-in native worldgen APIs for TerraForged) — this is a smaller, separate piece.
-
-### I-2. mod API: write blocks after the noise fill of `minecraft:noise` levels
-
-> **Use case.** Rivers and lakes above sea level. The terrain is the vanilla noise generator; we need to
-> put water into air columns of a chunk right after the noise fill (`NoiseBasedChunkGenerator.doFill`)
-> and before the surface rule, so the bed gets underwater surface blocks. The aquifer route does not fit:
-> it samples on a 16×12×16 grid, makes stone barriers on river steps and floods caves under high lakes.
->
-> **Ask.** A worker-thread hook per chunk, after the noise fill and before `surface`, with the same
-> `ChunkAccess` a `ChunkGenerator` gets plus reading blocks (`get_block`) and the level id, so a stateless
-> mod can fill columns. The WG heightmaps should be re-primed after it, as `mod_terrain::fill` does.
-
-### I-3. mod API: custom feature types (or a hook after carvers)
-
-> **Use case.** Seal water above sea level against carver cuts: after carvers, for each water block we
-> wrote, close air neighbours that our generator says are dry. On Fabric this is a `Feature` at
-> `RAW_GENERATION` added to all Overworld biomes.
->
-> **Ask.** `registrar.register_feature_type(...)` usable from `placed_feature` JSON and biome modifiers,
-> with read/write access to the 3×3 decoration region (`WorldGenLevel` subset: `get_block`, `set_block`,
-> heightmaps). A per-chunk hook after `carvers` with the same access would also do.
-
-### I-4. mod API: per-column fluid picker for the Overworld (and horizon#16424)
-
-> **Use case.** The far terrain (`lod_grid`) gets water only from the aquifer's fluid picker, so water
-> placed by I-2 never appears in LOD. We also need lava below −54 only near plate boundaries.
->
-> **Ask.** A registrar hook to supply the level's global fluid picker: `compute([x, y, z]) -> (level,
-> fluid)`, used by the noise aquifer and by `lod_grid`. Thanks for #16422 (named `position`); without a
-> `#[replaceable]` mark or an API it cannot be used from a mod on 0b14f8a. Please also land the #16424
-> items: no `i32::MAX` probes in `noise_based.rs:274–276`, `skip_above_y` respecting a per-column level,
-> and far-terrain bands that reach water above `sea_level + 64`.
->
-> **Cheapest variant:** mark `<GlobalFluidPicker as FluidPicker>::compute` (`horizon-world/src/worldgen/aquifer.rs`)
-> `#[horizon_mod_api_macros::replaceable]`. Unlike the noise case, a helper can build the returned `FluidStatus`
-> itself, so a mod could then answer per column, and `lod_grid` would show the water.
+- **I-1: `horizon#18281` → PR `#18350` (`register_density_function_type`) — ЗАКРЫТ / ВЛИТ `2026-11-19`, есть в SDK `f1bb66f` и `7ec3f5b46c`.**
+  Дополнительно в `main` влиты: `#21335` (LOD не искажается на резких шагах), `#21925` (`add_preset_spawn_center` — выбор центра спавна пресетом). Follow-up батчинг `#18372` взят в работу `2026-12-12`.
+- **I-2 (хук после шумовой заливки) — БОЛЬШЕ НЕ НУЖЕН:**
+  Вода `v1-dev-w` полностью ставится на шаге `RAW_GENERATION` одной фичей (Д-124, `PLAN-WATER-UPDATE` §8.2), поэтому I-3 покрывает оба пункта. (При необходимости доработки готового чанка до освещения в `main` `2026-12-11` также влит `chunk_shaper_for` `#21334` с `#[replaceable]`.)
+- **I-3: PR `#21364` (`register_feature_type`, закрыл `#21359`) — ВЛИТ В `main` `2026-12-10`, ОПУБЛИКОВАН в SDK `sdk-7ec3f5b46c` (Nightly 2026-12-13).**
+  Отдельный issue отправлять не нужно. Мод переключён на этот SDK 2026-12-19, вода Г5 включена в обычную сборку. Следим за follow-up'ами `#21607`, `#21683`, `#21911`.
+- **I-4 (`GlobalFluidPicker` + `horizon#16424`) — ОТКРЫТ:**
+  Готовый PR `horizon#19038` (по-колонковый опрос в `fill_noise` и учёт в `lod_grid`) открыт с 20.11 и ждёт влива. Своего Mod API / `#[replaceable]` на `GlobalFluidPicker::compute` пока нет — после влива `#19038` просить или API для `FluidPicker`, или пометку `#[replaceable]` на `<GlobalFluidPicker as FluidPicker>::compute`.
 
 ## 6. Риски
 
-- **Horizon не даст I-1 или затянет.** Тогда перенос стоит; путь Б только по решению автора (раздел 2).
-  Меньший шаг, который можно просить: `#[replaceable]` на `SeededContext::noise` **и** публичный
-  `horizon_core::noise::Noise` в `mod_api` — проверить в Г1, решает ли это проблему типов.
-- **API сделают «не так»** (без пакетного заполнения или не в `lod_grid`). Тогда скорость или даль хуже
-  старого мода. Замер Г4 (≤ +15 %) и ГА-2 это ловят; писать в тот же issue.
+- **Переход Horizon на Minecraft 26.4 (`#21345` / `#21842`).** На `main` активно готовится поддержка 26.4.
+  При смене версии до старта `.hmod` нужно перепроверить формат worldgen JSON и ассеты в Г1.
+- **Задержка публикации нового Nightly/SDK (снято).** SDK с `#21364` опубликован
+  (`sdk-7ec3f5b46c`, Nightly 2026-12-13), пин переключён 2026-12-19; `developer-install` больше не нужен.
+- **API работают «не так»** (без батчинга или расходятся с `lod_grid`). Замер Г4 (≤ +15 %) и ГА-2 это
+  ловят; отслеживать `#18372`.
 - **Мод с `[native]` привязан к одной сборке.** Каждый новый Nightly требует пересборки и проверки
   (`cargo horizon-mod update`). Job `fits-next` даёт ранний сигнал; выпускать мод под конкретный Nightly.
-- **Компилятор лаунчера 1.99.1 против нашего stable.** Ядро считает через `libm`, поэтому должно совпадать;
-  `parity` в CI гоняется именно на 1.99.1.
+- **Компилятор лаунчера против нашего stable.** Ядро считает через `libm`, поэтому должно совпадать;
+  `parity` в CI гоняется на версии компилятора лаунчера.
 - **`data/` мода во всех мирах.** Переопределение `minecraft:*` испортит ванильные миры — запрещено правилом
   раздела 1, проверка ГА-3.
-- **Разные точки вставки воды на Fabric и Horizon** дадут разные блоки у берегов. Правило: Horizon
-  повторяет путь Fabric (раздел 3); если I-2 не дадут, обе платформы переводятся на путь «всё на FEATURES».
 - **Старые миры.** `.hnmod`-миры `v1-dev` на новом Horizon не откроются с нашим генератором (мод не
   грузится). Это решение автора, не баг (раздел 7).
-- **Оценка:** Г1–Г4 и Г7 — около 2 недель кодера после влива I-1; Г5–Г6 — около 1 недели после I-2…I-4.
 
 ## 7. Решения автора
 
-Принято 2026-11-18 (Д-131): на новый API сейчас не переходим; Horizon на пине `66f3981`; вода на Fabric;
-I-1 отправить сейчас; путь Б — резерв.
+- Принято 2026-11-18 (Д-131), **заменено Д-146 (2026-12-13)**: Java/Fabric-ветка заморожена окончательно
+  («Java не грузит, не тянет, эффективнее ждать и делать на Horizon»); перенос на `.hmod` (`v1-dev-w`) —
+  единственный путь развития мода.
+- Принято 2026-12-19 (**Д-147**):
+  1. Старую линию (пин `66f3981`, `.hnmod`, `mod/`) **оставляем** в репозитории, не удаляем.
+  2. Первую `.hmod`-версию выпускаем **с водой только в ближних чанках** (без ожидания I-4 / `#19038`
+     и воды выше `y = 64` в дальнем LOD).
 
-Открыто:
-1. Когда закрывать старую линию (пин `66f3981`, `.hnmod`): сразу после ГА-1 или позже.
-2. Если I-1 откажут: идти путём Б (без нашего рельефа в дали, без шумовых пещер, со структурами не на
-   своей высоте) или ждать.
-3. Можно ли выпустить Horizon-версию с водой только вблизи (без I-4), или ждать I-4.
+Открытых вопросов по переносу не осталось: пин SDK переключён с `f1bb66f` на
+`7ec3f5b46c`, `dev-water` снят, вода Г5 в обычной сборке. Остался ручной in-game прогон ГА-1
+(вода только в ближних чанках по Д-147).
 
 ## 8. Файлы
 

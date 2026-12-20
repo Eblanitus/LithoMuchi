@@ -87,6 +87,13 @@ struct Site {
     family: Family,
     roll: f64,
     river: Option<(Vec2, u64, usize)>,
+    rim_phases: [f64; 3],
+}
+fn rim_factor(phases: [f64; 3], theta: f64, lo: f64) -> f64 {
+    let h = 0.5 * (2.0 * theta + phases[0]).sin()
+        + 0.3 * (3.0 * theta + phases[1]).sin()
+        + 0.2 * (5.0 * theta + phases[2]).sin();
+    lo + (1.0 - lo) * (0.5 + 0.5 * h).clamp(0.0, 1.0)
 }
 impl Site {
     fn new(seed: u64, params: &Params, family: Family, i: i64, j: i64) -> Self {
@@ -118,6 +125,17 @@ impl Site {
             Vec2::new(1., 0.),
             rng.next_range(-std::f64::consts::PI, std::f64::consts::PI),
         );
+        let mut rim_rng = CellRng::from_hash(cell_hash(
+            subseed(seed, "water.point_lakes.rim"),
+            i,
+            j,
+            family as i64,
+        ));
+        let rim_phases = [
+            rim_rng.next_unit() * std::f64::consts::TAU,
+            rim_rng.next_unit() * std::f64::consts::TAU,
+            rim_rng.next_unit() * std::f64::consts::TAU,
+        ];
         Self {
             center,
             axis,
@@ -127,16 +145,22 @@ impl Site {
             family,
             river: None,
             roll,
+            rim_phases,
         }
     }
-    // Bounded 3-lobed perturbation. Both contour probing and column inclusion
+    // Bounded angular perturbation. Both contour probing and column inclusion
     // use this same factor. The perturbed curve stays inside the major radius.
     fn rim(&self, dir: Vec2) -> f64 {
-        if self.family == Family::Glacial {
-            0.94 + 0.06 * dir.z * (3. - 4. * dir.z * dir.z)
-        } else {
-            1.
+        if self.family == Family::Oxbow {
+            return 1.0;
         }
+        let lo = match self.family {
+            Family::Glacial | Family::Thermokarst | Family::Sag => 0.68,
+            _ => 0.84,
+        };
+        let d = dir.normalized();
+        let theta = d.z.atan2(d.x);
+        rim_factor(self.rim_phases, theta, lo)
     }
     fn rho(&self, p: Vec2) -> f64 {
         if self.family == Family::Oxbow {
@@ -172,10 +196,25 @@ pub(super) struct Hit {
     pub edge: f64,
 }
 impl Hit {
-    pub fn apply(
+    #[allow(dead_code)]
+    pub fn apply(self, h: crate::height::HeightSample, p: &Params) -> crate::height::HeightSample {
+        self.apply_impl(h, p, None)
+    }
+    pub fn apply_at(
+        self,
+        h: crate::height::HeightSample,
+        p: &Params,
+        x: f64,
+        z: f64,
+        seed: u64,
+    ) -> crate::height::HeightSample {
+        self.apply_impl(h, p, Some((seed, x, z)))
+    }
+    fn apply_impl(
         self,
         mut h: crate::height::HeightSample,
         p: &Params,
+        sample_pos: Option<(u64, f64, f64)>,
     ) -> crate::height::HeightSample {
         let d = (self.edge - p.water.lake_calm_pad_blocks).max(0.);
         h.calm = h.calm.min(crate::math::smoothstep(
@@ -184,9 +223,20 @@ impl Hit {
             d,
         ));
         if self.rho <= 1.0 {
-            h.bed_y = h
-                .surface_y
-                .min(self.level - 1. - self.depth * (1. - self.rho * self.rho));
+            let mut bed = self.level - 1. - self.depth * (1. - self.rho * self.rho);
+            if let Some((seed, x, z)) = sample_pos {
+                let n = crate::noise::fbm2_unit(
+                    subseed(seed, "water.point_lakes.bed"),
+                    x / 24.0,
+                    z / 24.0,
+                    1.0,
+                    2,
+                    0.5,
+                )
+                .clamp(-1.0, 1.0);
+                bed = (bed + 0.6 * n).min(self.level - 1.0);
+            }
+            h.bed_y = h.surface_y.min(bed);
             h.surface_y = h.bed_y;
             h.offset = (h.surface_y - crate::height::SURFACE_BASE) / crate::height::OFFSET_SCALE;
             if self.wet {
@@ -195,8 +245,21 @@ impl Hit {
                 h.wet_kind = hydrology::SurfaceKind::Lake;
                 h.water_strength = 1.;
             }
-        } else if self.wet && self.edge <= p.water.beach_blocks {
-            h.point_shore = Some((self.body.point_material(), self.level as u16));
+        } else if self.wet {
+            if self.edge <= p.water.beach_blocks {
+                h.point_shore = Some((self.body.point_material(), self.level as u16));
+            }
+            // Soften rim toward the water level on lakes (except steep volcanic
+            // craters) up to 8 blocks out so glacial/tarn lakes merge smoothly
+            // into hillsides instead of ending in a vertical wall at edge = 3.1.
+            if !matches!(self.body, WaterBody::Crater) && self.edge <= 8.0 {
+                let bank = self.level - 1.0 + (0.65 * self.edge).ceil();
+                if bank < h.surface_y {
+                    h.surface_y = bank;
+                    h.bed_y = bank;
+                    h.offset = (bank - crate::height::SURFACE_BASE) / crate::height::OFFSET_SCALE;
+                }
+            }
         }
         h
     }
@@ -227,7 +290,7 @@ impl Generator {
         }) {
             self.pond_baseline(p)?.world.height
         } else {
-            crate::height::with_water_w(
+            crate::height::with_water_w_at(
                 crate::height::HeightSample {
                     surface_y: s.macro_y,
                     ..Default::default()
@@ -235,6 +298,7 @@ impl Generator {
                 s.micro_dy,
                 &g,
                 &self.params,
+                Some((self.seed, p.x, p.z)),
             )
         };
         Ok((h.surface_y, h.water_strength > 0., s.surface_y()))
@@ -544,14 +608,15 @@ impl Generator {
             return Ok(out);
         }
         for family in FAMILIES.into_iter().filter(|f| f.body() == body) {
-            let (side, ..) = family.dimensions(&self.params);
+            let (side, _, hi, _) = family.dimensions(&self.params);
+            let reach = radius + hi + family.search(self.params.mode) + 1.;
             let origin = self.site_origin(family);
             let local = center.sub(origin);
-            for i in ((local.x - radius) / side).floor() as i64
-                ..=((local.x + radius) / side).floor() as i64
+            for i in ((local.x - reach) / side).floor() as i64
+                ..=((local.x + reach) / side).floor() as i64
             {
-                for j in ((local.z - radius) / side).floor() as i64
-                    ..=((local.z + radius) / side).floor() as i64
+                for j in ((local.z - reach) / side).floor() as i64
+                    ..=((local.z + reach) / side).floor() as i64
                 {
                     let Some(site) = self.site_for(family, i, j) else {
                         continue;
@@ -581,18 +646,23 @@ impl Generator {
     }
     pub(super) fn pond_hit(&self, x: f64, z: f64) -> Result<Option<Hit>, RiverNetError> {
         let (tx, tz) = ((x / 16.).floor() as i64, (z / 16.).floor() as i64);
-        let halo = self.params.water.lake_calm_pad_blocks + self.params.water.calm_blocks[1];
+        let halo = (self.params.water.lake_calm_pad_blocks + self.params.water.calm_blocks[1])
+            .max(8.0);
         let ponds = self.pond_tiles.get_or_insert((tx, tz), || {
             let lo = Vec2::new(tx as f64 * 16., tz as f64 * 16.);
             let mut out = Vec::new();
             for family in FAMILIES {
-                let (side, ..) = family.dimensions(&self.params);
+                let (side, _, hi, _) = family.dimensions(&self.params);
+                // Учитываем максимальный радиус + сдвиг поиска (критично для
+                // Hotspot-кратеров у границ ячейки, иначе озеро режется по
+                // прямой границе тайла 16×16).
+                let reach = hi + halo + family.search(self.params.mode) + 1.;
                 let local = lo.sub(self.site_origin(family));
-                for i in ((local.x - halo) / side).floor() as i64
-                    ..=((local.x + 16. + halo) / side).floor() as i64
+                for i in ((local.x - reach) / side).floor() as i64
+                    ..=((local.x + 16. + reach) / side).floor() as i64
                 {
-                    for j in ((local.z - halo) / side).floor() as i64
-                        ..=((local.z + 16. + halo) / side).floor() as i64
+                    for j in ((local.z - reach) / side).floor() as i64
+                        ..=((local.z + 16. + reach) / side).floor() as i64
                     {
                         let Some(site) = self.site_for(family, i, j) else {
                             continue;
@@ -627,7 +697,7 @@ impl Generator {
             let d = p.sub(pond.site.center);
             let rho = pond.site.rho(p);
             let edge = if pond.site.family == Family::Oxbow {
-                (rho - 1.).max(0.) * pond.site.minor
+                (rho - 1.).max(0.) * pond.site.arc_width(p)
             } else if rho > 1. {
                 d.len() * (1. - 1. / rho)
             } else {
@@ -738,7 +808,7 @@ mod tests {
         let g = Generator::new(-1, Mode::Gameplay, GenVersion::V1DevW).unwrap();
         let col = g.water_column(-6423., 2933.);
         assert!(col.has_water());
-        assert_eq!(col.level, 113);
+        assert_eq!(col.level, 114);
         assert_eq!(col.body, WaterBody::Crater);
         assert_eq!(col.bed_mat, BedMaterial::Tuff);
         assert!(col.wall_exempt);
@@ -783,8 +853,74 @@ mod tests {
             ..hit
         }
         .apply(h, &p);
-        assert_eq!(bank.surface_y, h.surface_y);
+        assert_eq!(bank.surface_y, 84.);
+        assert_eq!(bank.bed_y, 84.);
         assert_eq!(bank.point_body, None);
         assert_eq!(bank.point_shore, Some((BedMaterial::Mud, 84)));
+    }
+    #[test]
+    fn vv3_point_lake_rim_harmonics_are_bounded_and_varying() {
+        for mode in Mode::ALL {
+            for f in FAMILIES {
+                let p = Params::defaults(GenVersion::V1DevW, mode);
+                let s = Site::new(7, &p, f, -2, 3);
+                let s2 = Site::new(7, &p, f, -2, 3);
+                assert_eq!(s.rim_phases, s2.rim_phases);
+                assert_eq!(s.rho(s.center), 0.);
+                assert!(s.rho(s.center).is_finite());
+                let lo = match f {
+                    Family::Glacial | Family::Thermokarst | Family::Sag => 0.68,
+                    _ => 0.84,
+                };
+                let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+                for k in 0..128 {
+                    let dir = rotate_unit(
+                        Vec2::new(1., 0.),
+                        std::f64::consts::TAU * (k as f64 / 128. - 0.5),
+                    );
+                    let r = s.rim(dir);
+                    assert!(r >= lo - 1e-12 && r <= 1.0 + 1e-12, "{f:?} {r}");
+                    low = low.min(r);
+                    high = high.max(r);
+                }
+                assert!(high - low > 0.02, "{f:?} контур не должен быть кругом");
+            }
+        }
+    }
+
+    #[test]
+    fn point_lake_rim_softens_bank_but_keeps_rock_bowls_sharp() {
+        let p = Params::defaults(GenVersion::V1DevW, Mode::Gameplay);
+        let h = crate::height::HeightSample {
+            surface_y: 92.,
+            ..Default::default()
+        };
+        let soft = |body| {
+            Hit {
+                wet: true,
+                body,
+                level: 84.,
+                depth: 2.,
+                rho: 1.1,
+                edge: 2.,
+            }
+            .apply(h, &p)
+        };
+        for body in [
+            WaterBody::GlacialPond,
+            WaterBody::Thermokarst,
+            WaterBody::SagPond,
+            WaterBody::Oxbow,
+            WaterBody::Tarn,
+        ] {
+            let out = soft(body);
+            assert_eq!(out.surface_y, 85., "{body:?}");
+            assert_eq!(out.bed_y, 85., "{body:?}");
+            assert!(out.surface_y >= 84., "{body:?}");
+            assert!(out.surface_y < h.surface_y, "{body:?}");
+        }
+        let out = soft(WaterBody::Crater);
+        assert_eq!(out.surface_y, h.surface_y, "Crater");
+        assert_eq!(out.bed_y, h.bed_y, "Crater");
     }
 }

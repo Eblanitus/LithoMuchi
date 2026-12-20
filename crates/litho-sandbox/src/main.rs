@@ -759,7 +759,13 @@ fn cmd_river_profile_stats(args: &[String]) -> Result<(), String> {
     let c = litho_core::Vec2::new(opts.center_x, opts.center_z);
     let q = g.macro_point(c.x, c.z);
     let mut len = [0.; 4];
-    let mut valley = [0usize; 5];
+    let mut valley = [0usize; litho_core::water_profile::ValleyClass::COUNT];
+    let mut braided_len = 0.0;
+    let mut fan_segments = 0usize;
+    let mut delta_fans = 0usize;
+    let mut wadi_reaches = 0usize;
+    let mut salt_lakes = 0usize;
+    let mut dry_basins = 0usize;
     let mut heights = std::collections::BTreeMap::new();
     let mut hanging = 0;
     let mut witness = None;
@@ -777,6 +783,12 @@ fn cmd_river_profile_stats(args: &[String]) -> Result<(), String> {
         for (total, d) in len.iter_mut().zip(survey.slope_length) {
             *total += d;
         }
+        braided_len += survey.braided_length;
+        fan_segments += survey.fan_segments;
+        delta_fans += survey.delta_fans;
+        wadi_reaches += survey.wadi_reaches;
+        salt_lakes += survey.salt_lakes;
+        dry_basins += survey.dry_basins;
         for lip in survey.lips {
             if witness.is_none() {
                 witness = water::wet_fall_face(&g, &lip, c, radius * l);
@@ -795,7 +807,7 @@ fn cmd_river_profile_stats(args: &[String]) -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(",");
     println!(
-        "{{\"seed\":{},\"mode\":\"{}\",\"center\":[{},{}],\"radius_l\":{},\"length_blocks\":{total:.3},\"slope_length_pct\":{{\"calm\":{:.3},\"riffle\":{:.3},\"rapid\":{:.3},\"cascade\":{:.3}}},\"fall_height_counts\":{{{hist}}},\"fall_valley_counts\":{{\"plain\":{},\"upland\":{},\"mountain_v\":{},\"glacial_u\":{},\"canyon\":{}}},\"hanging_lips\":{hanging},\"wet_example\":{witness}}}",
+        "{{\"seed\":{},\"mode\":\"{}\",\"center\":[{},{}],\"radius_l\":{},\"length_blocks\":{total:.3},\"slope_length_pct\":{{\"calm\":{:.3},\"riffle\":{:.3},\"rapid\":{:.3},\"cascade\":{:.3}}},\"fall_height_counts\":{{{hist}}},\"fall_valley_counts\":{{\"plain\":{},\"upland\":{},\"mountain_v\":{},\"glacial_u\":{},\"canyon\":{},\"braided\":{}}},\"hanging_lips\":{hanging},\"braided_length_blocks\":{braided_len:.3},\"fan_segments\":{fan_segments},\"delta_fans\":{delta_fans},\"wadi_reaches\":{wadi_reaches},\"salt_lakes\":{salt_lakes},\"dry_basins\":{dry_basins},\"wet_example\":{witness}}}",
         opts.seed,
         opts.mode.as_str(),
         c.x,
@@ -809,7 +821,8 @@ fn cmd_river_profile_stats(args: &[String]) -> Result<(), String> {
         valley[1],
         valley[2],
         valley[3],
-        valley[4]
+        valley[4],
+        valley[5]
     );
     Ok(())
 }

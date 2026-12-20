@@ -258,6 +258,7 @@ pub fn hydrology_field(kind: litho_core::SurfaceKind, strength: f64, base: [u8; 
         litho_core::SurfaceKind::Swamp => [82, 138, 92],
         litho_core::SurfaceKind::DryBasin => [190, 164, 112],
         litho_core::SurfaceKind::DeferredWater => [164, 100, 190],
+        litho_core::SurfaceKind::SaltLake => [216, 224, 210],
     };
     mix(base, color, clamp01(strength))
 }

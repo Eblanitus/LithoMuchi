@@ -464,6 +464,10 @@ pub fn river_axis(
         };
         let channels = net.channels();
         for reach in 0..channels.reaches().len() {
+            // ВО8: сухие вади — не водные русла и не считаются в доле мокрых осей.
+            if channels.reaches()[reach].kind == litho_core::channel::ReachKind::Wadi {
+                continue;
+            }
             let mut along = 0.0;
             let mut next = step / 2.0;
             for segment in channels.reach_segments(reach) {

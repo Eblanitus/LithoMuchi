@@ -3,8 +3,9 @@
 Подробности и история разведки — [спецификация v1.0, разделы 5 и 10](../spec/PLAN-v1.0-2026-11-06.md#5-платформа-horizon-что-известно)
 и [../archive/HORIZON.md](../archive/HORIZON.md).
 
-Статус: закрепления проверяет `tools/check_horizon_pins.py`; верно для фиксированной версии (`horizon` `66f3981`, mixins `5a64af9`,
-26.3 `5f312935`, libm `0.2.16`). При смене коммита проверять заново.
+Статус: обновлено **2026-12-19 (Д-146, Д-147)**. В репозитории две линии Horizon:
+- **старая линия (`.hnmod`, пин `66f3981`)**: закрепления проверяет `tools/check_horizon_pins.py` (`horizon` `66f3981`, mixins `5a64af9`, 26.3 `5f312935`, libm `0.2.16`). Раздел ниже описывает именно её;
+- **целевая линия (`.hmod`, новый Mod API)**: основной план переноса — [PLAN-HORIZON-PORT.md](../PLAN-HORIZON-PORT.md) (Java/Fabric заморожен Д-146). Мод закреплён на опубликованном SDK `sdk-7ec3f5b46c` (Nightly 2026-12-13), в котором есть `I-1` (`#18350`, `register_density_function_type`) и `I-3` (`#21364`, `register_feature_type`); вода `v1-dev-w` включена в обычную сборку `.hmod`, проверки `cargo horizon-mod check/build` проходят. Первая `.hmod`-версия выпускается с водой только в ближних чанках (Д-147); для воды > 64 в дальнем LOD остаётся `I-4` (`#16424` / PR `#19038` + хук `FluidPicker`).
 
 ## Точки внедрения
 
@@ -36,13 +37,9 @@
 
 ## Вода
 
-- Вода выше уровня моря: на пине механизма нет (Д-087, Д-088). Прежний вариант B (v1 без R2) из
-  [../archive/T142-DECISION.md](../archive/T142-DECISION.md) отменён решением автора Д-079
-  («R2 в объёме v1»); **Д-088 (2026-11-14) это уточнил: R2 вынесен из v1 на последний шаг
-  плана** — релиз v1 его не ждёт (см. «Решение по R2» ниже). Технический разбор спайка
-  в архиве остаётся верным.
-- Холодные озёра ждут этого механизма (Д-070).
-- На Fabric вода выше моря делается без Horizon: [../PLAN-WATER-UPDATE.md](../PLAN-WATER-UPDATE.md) (прежний [../PLAN-WATER-FABRIC.md](../PLAN-WATER-FABRIC.md) заменён). В Horizon вода придёт после horizon#18350.
+- Вода выше уровня моря: на старом пине `66f3981` механизма нет (Д-087, Д-088).
+- На новом `.hmod` API (Д-146, [../PLAN-HORIZON-PORT.md](../PLAN-HORIZON-PORT.md)) вода `v1-dev-w` ставится единой фичей `RAW_GENERATION` через `register_feature_type` (`#21364`, влит `2026-12-10`). Замороженная ветка Fabric ([../PLAN-WATER-UPDATE.md](../PLAN-WATER-UPDATE.md) §8) больше не развивается.
+- Для воды выше 64 в дальнем LOD и глубинной лавы на `-54` нужен `I-4` (`horizon#16424` / открытый PR `#19038` + API/хук `GlobalFluidPicker`).
 
 ### Разведка T142-бис: миксин-хук на пине невозможен (Д-088)
 
@@ -64,57 +61,18 @@
 Итог: на пине 66f3981 / mixins 5a64af9 хук на любой воде-решатель Horizon невозможен;
 тестовый маркер удалён.
 
-### Решение по R2 (Д-088)
+### Решение по R2 (Д-088 → Д-102 → Д-146)
 
-**Уточнено Д-102 (2026-11-15):** вся вода выше моря (R2, холодные пруды, «озёр на 100 L²»,
-доработка рек) ждёт, пока в Horizon появится нужный параметр; вариант «после v1 форк» снят.
-Состояние 2026-11-15: правка — PR `horizon-rust/horizon#16422` (открыт, не влит); оговорки к ней —
-issue `horizon-rust/horizon#16424` (заливка выше `skip_above_y`, пробы `i32::MAX`, LOD до моря +64),
-подробности в PLAN.md, раздел 6.
+- **2026-11-15 (Д-102):** вода выше моря на старом пине отложена.
+- **2026-11-18..19:** PR `#16422` влит, но в новом `.hmod` SDK миксины в `horizon_world` без `#[replaceable]` запрещены; issue `#16424` (пробы `i32::MAX`, `skip_above_y`, даль LOD > 64) остался открытым (PR `#19038` на рассмотрении).
+- **2026-12-13 (Д-146):** Java/Fabric заморожен; перенос воды `v1-dev-w` идёт в новый `.hmod` ([../PLAN-HORIZON-PORT.md](../PLAN-HORIZON-PORT.md)).
 
-Сначала доделываем остальные шаги плана (LOD T79, T113, T123, T77, метрики, игровые тесты,
-выпуск v1). По завершении — смотрим, принял ли Horizon именованный параметр `position` в
-`<GlobalFluidPicker as FluidPicker>::compute`: открытый issue
-[horizon-rust/horizon#16388](https://github.com/horizon-rust/horizon/issues/16388)
-(поведение не меняется; пин также должен включить horizon-mixins ≥ #24). Принял — обновить
-пин и делать R2 cancellable HEAD-хуком с биндингом `position: [i32; 3]`; нет — форк Horizon.
-Строка приёмки «озёр на 100 L²» (10.3) уходит вместе с R2 и v1 не блокирует.
+## Ограничения старого пина Horizon (`.hnmod`)
 
-### Разведка T142-бис: миксин-хук на пине невозможен (Д-088)
-
-Попытка повесить cancellable HEAD на вердикт воды `<GlobalFluidPicker as FluidPicker>::compute`
-отклонена CI (run 43587773951, маркер удалён, после уборки CI 43589348842 — 7/7):
-
-- id трейт-impl метода — `crate::module::<Type as Trait>::function`; плэйсхолдером без
-  `<… as …>` не резолвится (E_TARGET_NOT_FOUND в пинном `resolve()`);
-- пинный horizon-mixins `5a64af9` безусловно отклоняет деструктурированный параметр
-  `compute(&self, [_, y, _]: [i32; 3])` (E_INVALID_BINDING, `parameters()`), до любых
-  биндингов; смёрженный 2026-11-09 [#24](https://github.com/horizon-rust/horizon-mixins/pull/24)
-  эту ошибку снимает для именованных частей паттерна (`y`), но не для `position`, и в пин
-  не входит (пин 2026-11-05, отставание на 3 коммита от main mixins);
-- типово-generic кандидаты (`NoiseBasedAquifer::compute_substance`,
-  `DisabledAquifer::compute_substance`, `fill_noise`) идут в E_UNSUPPORTED_SIGNATURE
-  (`validate_target`); вопрос — открытая [horizon-mixins #16](https://github.com/horizon-rust/horizon-mixins/issues/16);
-- `const fn` (`FluidStatus::at`, `GlobalFluidPicker::new`) — тоже E_UNSUPPORTED_SIGNATURE.
-
-Итог: на пине 66f3981 / mixins 5a64af9 хук на любой воде-решатель Horizon невозможен;
-маркер не фичей не является.
-
-### Решение по R2 (Д-088)
-
-Сначала доделываем остальные шаги плана (LOD T79, T113, T123, T77, метрики, игровые тесты,
-выпуск v1). По завершении — смотрим, принял ли Horizon именованный параметр `position` в
-`<GlobalFluidPicker as FluidPicker>::compute`: открытый issue
-[horizon-rust/horizon#16388](https://github.com/horizon-rust/horizon/issues/16388)
-(поведение не меняется; пин также должен включить horizon-mixins ≥ #24). Принял — обновить
-пин и делать R2 cancellable HEAD-хуком с биндингом `position: [i32; 3]`; нет — форк Horizon.
-Строка приёмки «озёр на 100 L²» (10.3) уходит вместе с R2 и v1 не блокирует.
-
-## Ограничения Horizon
-
-- Mod-API: нативный мод — mixin-бандл, правящий исходники перед сборкой
+- Mod-API старого пина: нативный мод — mixin-бандл, правящий исходники перед сборкой
   (HEAD, BEFORE_CALL, RETURN, MODIFY_ARG, OVERWRITE).
 - Датапаки с worldgen работают; `world_preset` не читается; новые биомы отбрасываются.
-- Спавн ищется в радиусе 2048 от (0, 0).
+- На новом `.hmod` API эти три ограничения сняты (`world_preset` и свои биомы работают, генерация идёт через `register_density_function_type` `#18350` и `register_feature_type` `#21364`).
+- Спавн ищется в радиусе 2048 от (0, 0); на новом API влит `add_preset_spawn_center` (`#21925`).
 
 Связанные: [relief.md](relief.md), [modes-and-versions.md](modes-and-versions.md).

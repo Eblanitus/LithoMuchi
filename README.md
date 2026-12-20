@@ -19,31 +19,23 @@
 - **Два режима**, выбираются при создании мира:
   - *геймплейный*: близко к ванили, с большими биомами;
   - *научный*: максимально правдоподобно и менее играбельно, например по 1000 блоков одного биома.
-- **Rust.** Ядро генерации это отдельная библиотека без зависимостей от игры. Платформа выпуска — Horizon; Fabric (Java) — стенд разработки и вторая платформа на том же ядре.
+- **Rust (только Horizon).** Ядро генерации — отдельная библиотека без зависимостей от игры. Единственная целевая платформа — [Horizon](https://github.com/horizon-rust/horizon) (решение автора Д-146 от 2026-12-13: разработка Java/Fabric-версии прекращена).
 
 ## Статус
 
-Состояние на **2026-11-21** (`main` = `11f1ca7`). Что готово, что не
+Состояние на **2026-12-19** (обновление документации Д-147). Что готово, что не
 работает и что делать дальше по порядку — в [docs/PLAN.md](docs/PLAN.md).
 
 - **v0 заморожена** (Д-026): scientific `5cdbe1d36ef8d16a`, gameplay `b48e8037c4e85977`.
-- **v1-dev** — рабочая линия: scientific `0079371c3c2f7f35`, gameplay `13ca6fd2452c807c`.
+- **v1-dev** — базовая рабочая линия: scientific `0079371c3c2f7f35`, gameplay `13ca6fd2452c807c`.
   Числа: [docs/PARAMS-V1-DEV.md](docs/PARAMS-V1-DEV.md).
-- Мод собирается в `.hnmod` (`tools/package_mod.py`), CI проверяет его на закреплённых
-  исходниках Horizon (пин `66f3981`).
-- Сделаны задачи К1–К9 и К11 плана (биомы от пояса, стены, берега, высота научного мира,
-  паки в `.hnmod`). К11 автор проверил в игре 2026-11-18. Правка «плоские участки суши»
-  (PR #53) ждёт игровой проверки. Дальше — проверки автора А1–А6 и выпуск v1 (К10).
-- **Fabric.** Переход начат до v1 (решение автора 2026-11-17): мод под Fabric 26.3 на том же
-  ядре — PR #51 (шаги Ф1–Ф5, [docs/PLAN-FABRIC.md](docs/PLAN-FABRIC.md)).
-- **Вода выше уровня моря.** На Horizon вынесена из v1 и ждёт правку в Horizon
-  ([issue #16388](https://github.com/horizon-rust/horizon/issues/16388)). На Fabric делается
-  штатно по действующему плану [docs/PLAN-WATER-UPDATE.md](docs/PLAN-WATER-UPDATE.md)
-  (ВО0–ВО9, Д-129): версия генератора `v1-dev-w`, пресеты Литосферити на Fabric переведены на неё.
-  Прежний [docs/PLAN-WATER-FABRIC.md](docs/PLAN-WATER-FABRIC.md) заменён (Д-130): его шаги В1–В5
-  вышли как `v1-dev-r2`, В6 и В7 отменены. Сделаны ВО0, ВО1 и ВО2; ВО3 (сток по `S0`, озёра
-  в котловинах) — главный открытый шаг, от него зависят места рек и озёр.
-  Итог сверки кода 26.3 — [docs/FABRIC-WATER-NOTES.md](docs/FABRIC-WATER-NOTES.md).
+- **Старая линия Horizon (`.hnmod`):** собирается через `tools/package_mod.py`, CI проверяет её на закреплённых
+  исходниках Horizon (пин `66f3981`). Сделаны задачи К1–К9 и К11; К11 проверена в игре 2026-11-18.
+- **Перенос на новый Horizon (`.hmod`):** основной действующий план — [docs/PLAN-HORIZON-PORT.md](docs/PLAN-HORIZON-PORT.md) (Д-146).
+  Мод переключён на опубликованный SDK `sdk-7ec3f5b46c` (Nightly 2026-12-13): в нём есть и `I-1` (`#18350`, свои типы density function), и `I-3` (`#21364`, `register_feature_type` — постановка воды одной фичей). Вода `v1-dev-w` включена в обычную сборку `.hmod` (фича `dev-water` снята); `fmt`, `clippy`, `cargo test` и `cargo horizon-mod check/build` проходят. Для воды выше 64 в дальнем LOD остаётся `I-4` (`#16424`, открытый PR `#19038` + хук `FluidPicker`); первая `.hmod`-версия выпускается без неё (Д-147).
+- **Водное обновление (`v1-dev-w`):** ядро переведено на модель `S0` ([docs/PLAN-WATER-UPDATE.md](docs/PLAN-WATER-UPDATE.md));
+  выполнены ВО0–ВО3, ВО4, ВО5 и ВО7 (Д-143…Д-145). Дальнейшее доведение и игровая интеграция идут на Horizon (`.hmod`), не на Java.
+- **Fabric / Java — заморожен (Д-146, 2026-12-13):** автор отказался от Java-версии (Java не тянет целевые масштабы и дальность). Наработки `fabric/`, `crates/litho-ffi` и планы [docs/PLAN-FABRIC.md](docs/PLAN-FABRIC.md) / [docs/PLAN-WATER-FABRIC.md](docs/PLAN-WATER-FABRIC.md) сохраняются в репозитории как архивные/эталонные без дальнейшего развития.
 
 Вливы в `main` не означают приёмку v1: «готово» наступает по критериям
 [пересмотра, раздел 10](docs/spec/PLAN-REVISION-2026-11-08.md#10-критерии-готовности-v1-новые-предложение),
@@ -89,8 +81,9 @@ cargo run -p xtask -- params-doc --version v1-dev
   критериями 10.1. Для архитектуры читайте разделы 1, 6 и 7 плана v1.0;
 - [docs/wiki/](docs/wiki/README.md) — справочник по темам: как устроен мир сейчас и какие
   числа изменились после спецификации;
-- [docs/PLAN-FABRIC.md](docs/PLAN-FABRIC.md) — переход на Fabric, и
-  [docs/PLAN-WATER-FABRIC.md](docs/PLAN-WATER-FABRIC.md) — вода выше моря на Fabric;
+- [docs/PLAN-HORIZON-PORT.md](docs/PLAN-HORIZON-PORT.md) — перенос мода и воды `v1-dev-w` на новый Horizon (`.hmod`);
+- [docs/PLAN-WATER-UPDATE.md](docs/PLAN-WATER-UPDATE.md) — водные алгоритмы ядра (`v1-dev-w`, ВО0–ВО9);
+- [docs/PLAN-FABRIC.md](docs/PLAN-FABRIC.md) и [docs/PLAN-WATER-FABRIC.md](docs/PLAN-WATER-FABRIC.md) — замороженная линия Java/Fabric (Д-146);
 - [docs/DECISIONS.md](docs/DECISIONS.md) — журнал решений;
 - [docs/archive/](docs/archive/) — старые отчёты и статусы, не руководство.
 

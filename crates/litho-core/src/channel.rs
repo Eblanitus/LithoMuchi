@@ -74,6 +74,8 @@ impl ReachEnd {
 pub enum ReachKind {
     Channel,
     Delta,
+    /// ВО8: сухое русло (вади) в пустынях.
+    Wadi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,6 +178,15 @@ pub struct ChannelHit {
     /// ВО1-2 (6.5): `max(S0_macro)` на пробах `±R_v` от оси (§6.3, п. 1) —
     /// для склона долины `s_eff`. `0.0` — не считалась, склон = `s_wall`.
     pub gp: f64,
+    /// ВО6: конус выноса на изломе «горная → равнинная» (только `v1-dev-w`).
+    /// Меняет только материал coverage; рельеф не поднимает.
+    pub alluvial_fan: bool,
+    /// ВО8: тип звена (Channel, Delta, Wadi).
+    pub reach_kind: ReachKind,
+    /// `v1-dev-w`: рядом со ступенькой уровня профиля (`up > down` или
+    /// соседний подсегмент меняет зеркало) — берег поднимается на 1 блок до
+    /// `level`, чтобы поток со ступеньки не переливался в пойму.
+    pub near_step: bool,
 }
 
 /// Внутренний результат проверки одного отрезка: хит плюс величины, которых
@@ -350,6 +361,175 @@ pub struct ChannelNetwork {
     w_shore_l: f64,
 }
 
+/// ВО8: строит вади (сухие русла) в сухих зонах (R ≥ 2).
+/// Вади — русла с площадью водосбора ≥ порога, но Q < q_min.
+/// level = NONE, плоское песчаное дно 4–10 бл., склон ~1:3, не поднимает рельеф выше S0.
+fn build_wadis(
+    nodes: &[DrainageNode],
+    runoff: &Runoff,
+    active: &[bool],
+    params: &Params,
+    reach_offset: usize,
+    segment_offset: usize,
+) -> (Vec<ChannelReach>, Vec<ChannelSegment>) {
+    let q_min = params.channels.q_min_mm_l2;
+    let wadi_min_upstream = params.channels.wadi_min_upstream_nodes;
+    let mut wadi_reaches = Vec::new();
+    let mut wadi_segments = Vec::new();
+
+    // Топологический подсчёт площади водосбора (число узлов, включая сам узел).
+    let n = nodes.len();
+    let mut indegree = vec![0_usize; n];
+    for flow in runoff.nodes() {
+        if let Some(down) = flow.downstream
+            && down < n
+        {
+            indegree[down] += 1;
+        }
+    }
+    let mut queue = std::collections::VecDeque::new();
+    for (k, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(k);
+        }
+    }
+    let mut upstream_count = vec![1_usize; n];
+    while let Some(k) = queue.pop_front() {
+        if let Some(down) = runoff.nodes()[k].downstream
+            && down < n
+        {
+            upstream_count[down] += upstream_count[k];
+            indegree[down] -= 1;
+            if indegree[down] == 0 {
+                queue.push_back(down);
+            }
+        }
+    }
+
+    let aridity_threshold = 2.0; // R = PET/P ≥ 2
+    let is_candidate = |k: usize| {
+        if active[k] {
+            return false;
+        }
+        let nr = &runoff.nodes()[k];
+        let aridity = if nr.p_mm > 0.0 {
+            nr.pet_mm / nr.p_mm
+        } else {
+            f64::INFINITY
+        };
+        aridity >= aridity_threshold
+            && upstream_count[k] >= wadi_min_upstream
+            && nr.discharge_mm_l2 < q_min
+            && nr.downstream.is_some_and(|d| d < n)
+    };
+    let mut has_candidate_parent = vec![false; n];
+    for k in 0..n {
+        if is_candidate(k)
+            && let Some(down) = runoff.nodes()[k].downstream
+            && down < n
+        {
+            has_candidate_parent[down] = true;
+        }
+    }
+    let mut visited = vec![false; n];
+
+    for head in 0..n {
+        if !is_candidate(head) || has_candidate_parent[head] || visited[head] {
+            continue;
+        }
+
+        // Строим цепочку вади вниз по течению до мокрой реки, выхода или развилки.
+        let mut chain = vec![head];
+        visited[head] = true;
+        let mut current = head;
+        let end = loop {
+            let flow = &runoff.nodes()[current];
+            let Some(down) = flow.downstream else {
+                break ReachEnd::Boundary;
+            };
+            if down >= n {
+                break ReachEnd::Boundary;
+            }
+            chain.push(down);
+            if active[down] {
+                break ReachEnd::Confluence;
+            }
+            if nodes[down].outlet.is_outlet() || nodes[down].depression.is_some() {
+                break ReachEnd::Boundary;
+            }
+            if visited[down] {
+                break ReachEnd::Confluence;
+            }
+            visited[down] = true;
+            if chain.len() > n {
+                break ReachEnd::Boundary;
+            }
+            current = down;
+        };
+
+        if chain.len() < 2 {
+            continue;
+        }
+
+        let base = chain_vertices(&chain, nodes, runoff, params);
+        let smoothed = chaikin(&chaikin(&base));
+        let mut sampled = resample(&smoothed, params.drainage.step_l);
+        // Гарантируем инварианты `ChannelNetwork::check()` для сухого вади:
+        // положительную ширину, `valley_l >= core_l` и невозрастающий `mirror_y`.
+        let mut running_mirror = f64::INFINITY;
+        for v in &mut sampled {
+            if !v.core_l.is_finite() || v.core_l <= 0.0 {
+                v.core_l = (4.0 / params.block.l_blocks).max(1e-4);
+            }
+            if !v.valley_l.is_finite() || v.valley_l < v.core_l {
+                v.valley_l = v.core_l;
+            }
+            if !v.mirror_y.is_finite() {
+                v.mirror_y = crate::height::SEA_LEVEL;
+            }
+            running_mirror = running_mirror.min(v.mirror_y);
+            v.mirror_y = running_mirror;
+        }
+
+        let local_first = wadi_segments.len();
+        let reach_id = reach_offset + wadi_reaches.len();
+        for pair in sampled.windows(2) {
+            if pair[0].point.dist2(pair[1].point) <= 1e-24 {
+                continue;
+            }
+            wadi_segments.push(ChannelSegment {
+                a: pair[0],
+                b: pair[1],
+                reach: reach_id,
+            });
+        }
+        let segment_count = wadi_segments.len() - local_first;
+        if segment_count == 0 {
+            continue;
+        }
+
+        let length_l: f64 = wadi_segments[local_first..]
+            .iter()
+            .map(|s| s.a.point.sub(s.b.point).len())
+            .sum();
+
+        wadi_reaches.push(ChannelReach {
+            source_node: head,
+            mouth_node: *chain.last().expect("цепочка непуста"),
+            end,
+            length_l,
+            sinuosity: 1.0,
+            plain: true,
+            kind: ReachKind::Wadi,
+            parent_reach: None,
+            first_segment: segment_offset + local_first,
+            segment_count,
+        });
+    }
+
+    (wadi_reaches, wadi_segments)
+}
+
 impl ChannelNetwork {
     /// ВО1-2 (6.5): ширина коридора W вокруг оси в L (ядро + береговая
     /// полоса + пойма + дальность склона). Ноль — версия без W.
@@ -481,6 +661,13 @@ impl ChannelNetwork {
             let smoothed = chaikin(&chaikin(&base));
             let sampled = resample(&smoothed, params.drainage.step_l);
             let mut meandered = meander(&sampled, meander_seed, plate_id, reaches.len());
+            if params.version.is_water_update()
+                && upstream[head] == 0
+                && runoff.nodes()[head].inflow_mm_l2 <= 0.0
+                && nodes[head].depression.is_none()
+            {
+                taper_head_w(&mut meandered, params);
+            }
             assign_mirror(&mut meandered, plain, params);
             let first_segment = segments.len();
             for pair in meandered.windows(2) {
@@ -520,7 +707,22 @@ impl ChannelNetwork {
                 segment_count,
             });
         }
-        let (reaches, segments) = append_deltas(reaches, segments, seed, plate_id, params);
+        let (mut reaches, mut segments) = append_deltas(reaches, segments, seed, plate_id, params);
+        // ВО8: строим вади (сухие русла) в сухих зонах (R ≥ 2).
+        // Вади — это русла с площадью водосбора ≥ порога, но Q < q_min.
+        // Не ломают water-leaks, не считаются сухой осью мокрой реки.
+        if params.version.is_water_update() {
+            let wadi_reaches = build_wadis(
+                &nodes,
+                &runoff,
+                &active,
+                params,
+                reaches.len(),
+                segments.len(),
+            );
+            reaches.extend(wadi_reaches.0);
+            segments.extend(wadi_reaches.1);
+        }
         // ВО1-2 (6.5): ширина коридора W для корзин и отсечки влияния.
         let w_corridor_k = if params.version.is_water_update() {
             0.5 + params
@@ -762,20 +964,37 @@ impl ChannelNetwork {
         if distance_l > influence_l {
             return None;
         }
-        let core_strength = 1.0 - smoothstep(at.core_l, at.core_l + fade, distance_l);
-        let valley_strength = 1.0 - smoothstep(0.0, influence_l, distance_l);
+        let is_wadi = self.reaches[segment.reach].kind == ReachKind::Wadi;
+        let core_strength = if is_wadi {
+            0.0
+        } else {
+            1.0 - smoothstep(at.core_l, at.core_l + fade, distance_l)
+        };
+        let valley_strength = if is_wadi {
+            0.0
+        } else {
+            1.0 - smoothstep(0.0, influence_l, distance_l)
+        };
         let bank_l = (self.bank_fraction * at.core_l).max(self.bank_min_l);
-        let bank_strength = 1.0 - smoothstep(at.core_l, at.core_l + bank_l, distance_l);
+        let bank_strength = if is_wadi {
+            0.0
+        } else {
+            1.0 - smoothstep(at.core_l, at.core_l + bank_l, distance_l)
+        };
         let delta_strength = if self.reaches[segment.reach].kind == ReachKind::Delta {
             valley_strength
         } else {
             0.0
         };
-        let large = smoothstep(
-            0.5 * self.gallery_q_min_mm_l2,
-            self.gallery_q_min_mm_l2,
-            at.discharge_mm_l2,
-        );
+        let large = if is_wadi {
+            0.0
+        } else {
+            smoothstep(
+                0.5 * self.gallery_q_min_mm_l2,
+                self.gallery_q_min_mm_l2,
+                at.discharge_mm_l2,
+            )
+        };
         let gallery = large * (1.0 - smoothstep(0.0, gallery_l, distance_l));
         let reach = &self.reaches[segment.reach];
         let last = reach.first_segment + reach.segment_count;
@@ -808,8 +1027,11 @@ impl ChannelNetwork {
                 bend: at.bend,
                 valley_class: ValleyClass::default(),
                 flow_class: FlowClass::default(),
+                alluvial_fan: false,
                 plunge_depth: 0.,
                 gp: 0.0,
+                reach_kind: reach.kind,
+                near_step: false,
             },
         })
     }
@@ -966,6 +1188,42 @@ fn append_deltas(
         }
     }
     (reaches, segments)
+}
+
+/// `v1-dev-w`: плавное сужение истинного истока реки от 1-блочного ручейка
+/// к полной ширине русла, чтобы исток не обрывался прямоугольной стенкой 4–6 бл.
+fn taper_head_w(points: &mut [ChannelPoint], params: &Params) {
+    if points.len() < 2 {
+        return;
+    }
+    let l = params.block.l_blocks;
+    let total_blocks: f64 = points
+        .windows(2)
+        .map(|pair| pair[0].point.sub(pair[1].point).len() * l)
+        .sum();
+    let max_taper: f64 = if params.mode == crate::mode::Mode::Gameplay {
+        28.0
+    } else {
+        56.0
+    };
+    let taper_blocks = max_taper.min(0.4 * total_blocks);
+    if taper_blocks <= 1.0 {
+        return;
+    }
+    let min_core_l = 1.0 / l;
+    let mut dist = 0.0;
+    let mut prev = points[0].point;
+    for p in points.iter_mut() {
+        dist += p.point.sub(prev).len() * l;
+        prev = p.point;
+        if dist >= taper_blocks {
+            break;
+        }
+        let t = smoothstep(0.0, taper_blocks, dist);
+        p.core_l = lerp(min_core_l.min(p.core_l), p.core_l, t).max(1e-5);
+        p.valley_l = p.valley_l.max(p.core_l);
+        p.depth_blocks = lerp(1.0_f64.min(p.depth_blocks), p.depth_blocks, t).max(1.0);
+    }
 }
 
 /// T145: зеркало русла из `route_km`, округлённое до блока и не растущее
@@ -1341,6 +1599,9 @@ mod tests {
                             flow_class: super::FlowClass::Calm,
                             plunge_depth: 0.,
                             gp: 0.0,
+                            alluvial_fan: false,
+                            reach_kind: net.reaches()[segment.reach].kind,
+                            near_step: false,
                             mouth_distance_l: (1.0 - t) * ab.dot(ab).sqrt()
                                 + net
                                     .reach_segments(segment.reach)

@@ -1,0 +1,205 @@
+# Г7 (docs/PLAN-HORIZON-PORT.md): проверка, паритет и сборка нового Horizon `.hmod`.
+# Готовый пакет — артефакт `litospherity-hmod` этого workflow.
+name: hmod
+
+on:
+  push:
+    paths:
+      - "crates/litho-core/**"
+      - "hmod/**"
+      - "tools/xtask/**"
+      - "tools/hmod_resources.py"
+      - "tools/test_hmod_resources.py"
+      - "tools/fabric_resources.py"
+      - "tools/horizon-revisions.json"
+      - "tools/check_horizon_pins.py"
+      - ".github/workflows/hmod.yml"
+  pull_request:
+    paths:
+      - "crates/litho-core/**"
+      - "hmod/**"
+      - "tools/xtask/**"
+      - "tools/hmod_resources.py"
+      - "tools/test_hmod_resources.py"
+      - "tools/fabric_resources.py"
+      - "tools/horizon-revisions.json"
+      - "tools/check_horizon_pins.py"
+      - ".github/workflows/hmod.yml"
+  schedule:
+    # Ночная проверка совместимости с последним опубликованным SDK Horizon (fits-next).
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hmod-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check-pins:
+    name: Pins, resource tests & litho-core copy
+    runs-on: ubuntu-latest
+    outputs:
+      hmod_game: ${{ steps.pins.outputs.hmod_game }}
+      hmod_horizon: ${{ steps.pins.outputs.hmod_horizon }}
+      hmod_sdk: ${{ steps.pins.outputs.hmod_sdk }}
+      hmod_rust: ${{ steps.pins.outputs.hmod_rust }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read hmod pins
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          p = json.load(open("tools/horizon-revisions.json", encoding="utf-8"))
+          for k in ("hmod_game", "hmod_horizon", "hmod_sdk", "hmod_rust"):
+              print(f"{k}={p[k]}")
+          PY
+      - name: Check pins and resource generator unit tests
+        run: |
+          python3 tools/check_horizon_pins.py
+          python3 tools/test_fabric_resources.py
+          python3 tools/test_hmod_resources.py
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hmod-xtask
+          cache-workspace-crates: "true"
+      - name: Stage litho-core into hmod/src/litho_core and verify hashes
+        run: |
+          cargo run -p xtask --release -- hmod
+          cargo run -p xtask --release -- hmod-check
+          python3 tools/check_horizon_pins.py
+
+  parity:
+    name: SDK check & 5000-point parity
+    needs: check-pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install launcher-pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.check-pins.outputs.hmod_rust }}
+          components: rustfmt, clippy
+      - name: Cache Horizon SDK api-source
+        uses: actions/cache@v4
+        id: sdk-cache
+        with:
+          path: hmod/.horizon/sdk/api
+          key: horizon-api-source-${{ needs.check-pins.outputs.hmod_sdk }}
+      - name: Download Horizon SDK api-source
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p hmod/.horizon/sdk/api
+          curl -fsSL "https://github.com/horizon-rust/horizon/releases/download/${{ needs.check-pins.outputs.hmod_sdk }}/api-source.tar.xz" -o /tmp/api-source.tar.xz
+          tar -xf /tmp/api-source.tar.xz -C hmod/.horizon/sdk/api
+      - name: Copy litho-core into hmod/src/litho_core
+        run: |
+          cargo run -p xtask --release -- hmod
+          python3 tools/check_horizon_pins.py
+      - name: Cache hmod Cargo target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hmod
+          key: hmod-parity-${{ needs.check-pins.outputs.hmod_sdk }}
+      - name: fmt, clippy and 5000-point bit-exact parity tests
+        working-directory: hmod
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release -- --nocapture
+
+  package:
+    name: Build & verify .hmod package
+    needs: [check-pins, parity]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.check-pins.outputs.hmod_rust }}
+      - name: Cache cargo-horizon-mod binary
+        uses: actions/cache@v4
+        id: tool-cache
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ needs.check-pins.outputs.hmod_horizon }}
+      - name: Build cargo-horizon-mod from pinned Horizon tarball
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: |
+          REV="${{ needs.check-pins.outputs.hmod_horizon }}"
+          curl -fsSL "https://github.com/horizon-rust/horizon/archive/${REV}.tar.gz" -o /tmp/horizon.tar.gz
+          tar -xzf /tmp/horizon.tar.gz -C /tmp
+          cargo install --locked --path "/tmp/horizon-${REV}/crates/cargo-horizon-mod"
+      - name: Cache Horizon SDK for cargo-horizon-mod
+        uses: actions/cache@v4
+        with:
+          path: hmod/.horizon/sdk
+          key: horizon-mod-sdk-${{ needs.check-pins.outputs.hmod_sdk }}
+      - name: Download vanilla server.jar and generate hmod/data + hmod/assets
+        run: |
+          set -e
+          MV="${{ needs.check-pins.outputs.hmod_game }}"
+          URL=$(curl -fsS https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | jq -r --arg v "$MV" '.versions[]|select(.id==$v).url')
+          SRV=$(curl -fsS "$URL" | jq -r '.downloads.server.url')
+          mkdir -p out
+          curl -fsS -o out/server.jar "$SRV"
+          cargo run -p xtask --release -- hmod --server-jar out/server.jar
+          cargo run -p xtask --release -- hmod-check --require-data
+          python3 tools/check_horizon_pins.py
+      - name: Build and verify litospherity.hmod
+        working-directory: hmod
+        run: |
+          rm -f Cargo.lock
+          cargo horizon-mod build
+          cargo horizon-mod check target/horizon-mod/litospherity.hmod
+          cargo horizon-mod fits target/horizon-mod/litospherity.hmod
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litospherity-hmod
+          path: hmod/target/horizon-mod/litospherity.hmod
+
+  fits-next:
+    name: Check against latest Horizon SDK (non-blocking)
+    needs: check-pins
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find latest published sdk-* release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh api repos/horizon-rust/horizon/releases --jq '[.[] | select(.tag_name | startswith("sdk-"))][0].tag_name')
+          echo "sdk_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Latest Horizon SDK: $TAG"
+      - name: Download latest sdk.json and api-source
+        id: fetch
+        run: |
+          TAG="${{ steps.latest.outputs.sdk_tag }}"
+          mkdir -p hmod/.horizon/sdk/api
+          curl -fsSL "https://github.com/horizon-rust/horizon/releases/download/${TAG}/sdk.json" -o /tmp/sdk.json
+          RUST_VER=$(jq -r '.toolchain.rust // "stable"' /tmp/sdk.json)
+          echo "rust=$RUST_VER" >> "$GITHUB_OUTPUT"
+          curl -fsSL "https://github.com/horizon-rust/horizon/releases/download/${TAG}/api-source.tar.xz" -o /tmp/api-source.tar.xz
+          tar -xf /tmp/api-source.tar.xz -C hmod/.horizon/sdk/api
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.fetch.outputs.rust }}
+      - name: Stage litho-core and compile against latest SDK
+        run: |
+          cargo run -p xtask --release -- hmod
+          set +e
+          (cd hmod && cargo check --all-targets && cargo test --release)
+          STATUS=$?
+          {
+            echo "### fits-next (${{ steps.latest.outputs.sdk_tag }}, rust ${{ steps.fetch.outputs.rust }})"
+            if [ "$STATUS" -eq 0 ]; then
+              echo "- Status: **OK** (compiles and passes parity tests against latest SDK)"
+            else
+              echo "- Status: **BROKEN** (exit $STATUS — update hmod pin / API adapter)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $STATUS

@@ -197,10 +197,18 @@ fn river_axis(generator: &Generator, column: &WaterColumn, x: i64, z: i64, out: 
     };
     let on_axis = if generator.params().version.is_water_update() {
         let l = generator.params().block.l_blocks;
-        hydrology.channels.nearest.is_some_and(|hit| {
-            let half = 0.5 * (hit.core_l * l).max(1.0);
-            hit.distance_l * l <= half
-        })
+        hydrology
+            .channels
+            .nearest
+            .iter()
+            .chain(hydrology.channels.extra.iter())
+            .any(|hit| {
+                if hit.reach_kind == litho_core::channel::ReachKind::Wadi {
+                    return false;
+                }
+                let half = 0.5 * (hit.core_l * l).max(1.0);
+                hit.distance_l * l <= half
+            })
     } else {
         hydrology.channels.core > RIVER_AXIS_CORE
     };
@@ -277,9 +285,26 @@ fn check_column(generator: &Generator, column: &WaterColumn, x: i64, z: i64, out
             column.surface, column.level
         ));
     }
-    for (dx, dz) in [(1_i64, 0_i64), (-1, 0), (0, 1), (0, -1)] {
-        let neighbor = generator.water_column((x + dx) as f64, (z + dz) as f64);
-        let w = generator.params().version.is_water_update();
+    let w = generator.params().version.is_water_update();
+    let neighbors = [(1_i64, 0_i64), (-1, 0), (0, 1), (0, -1)]
+        .map(|(dx, dz)| (dx, dz, generator.water_column((x + dx) as f64, (z + dz) as f64)));
+    // В `v1-dev-w` верхний блок воды стоит на `level - 1`, поэтому на плоских
+    // спокойных участках сухой берег `surface == level - 1` идёт вровень с
+    // водой (протечки нет). У 1-блочной ступеньки или слияния с более высокой
+    // рекой поток идёт на `y = level`, и там берег обязан быть ≥ `level`.
+    let has_upper_step = w
+        && (column.flow != litho_core::water_profile::FlowClass::Calm
+            || neighbors.iter().any(|(_, _, n)| {
+                n.has_water()
+                    && n.kind == litho_core::SurfaceKind::River
+                    && n.level > column.level
+            }));
+    let min_bank = if w && !has_upper_step {
+        column.level - 1
+    } else {
+        column.level
+    };
+    for (dx, dz, neighbor) in neighbors {
         let marked = matches!(
             column.flow,
             litho_core::water_profile::FlowClass::FallTop
@@ -307,7 +332,7 @@ fn check_column(generator: &Generator, column: &WaterColumn, x: i64, z: i64, out
                 ));
             }
         } else if neighbor.surface != WaterColumn::NONE
-            && neighbor.surface < column.level
+            && neighbor.surface < min_bank
             && neighbor.surface > SEA
         {
             // Сосед ниже уровня моря — это море, а не суша: игра наливает

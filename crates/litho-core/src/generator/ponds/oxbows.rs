@@ -42,13 +42,11 @@ impl Index {
                 }
                 let v = segments[k].a;
                 let width = v.core_l * l;
-                let outer = segments[k]
-                    .b
-                    .point
-                    .sub(segments[k - 1].a.point)
-                    .normalized()
-                    .perp()
-                    .scale(v.bend.signum());
+                let tangent = segments[k].b.point.sub(segments[k - 1].a.point);
+                if tangent.len() <= 1e-12 {
+                    return;
+                }
+                let outer = tangent.normalized().perp().scale(v.bend.signum());
                 let radius = 0.6 * v.meander_amplitude_l * l;
                 let tube = 0.4 * width;
                 let pivot = v.point.sub(g.spawn_shift).scale(l);
@@ -58,6 +56,17 @@ impl Index {
                     (0.5 + g.params.water.floodplain_w[0]) * width + 6. + tube + 0.5 * radius,
                 ));
                 let segment = channels.reach_first_segment(i) + k;
+                let mut rim_rng = CellRng::from_hash(cell_hash(
+                    subseed(g.seed, "water.point_lakes.rim"),
+                    i as i64,
+                    segment as i64,
+                    Family::Oxbow as i64,
+                ));
+                let rim_phases = [
+                    rim_rng.next_unit() * 2.0 * PI,
+                    rim_rng.next_unit() * 2.0 * PI,
+                    rim_rng.next_unit() * 2.0 * PI,
+                ];
                 let site = Site {
                     family: Family::Oxbow,
                     roll: 0.,
@@ -71,6 +80,7 @@ impl Index {
                         3.
                     },
                     river: Some((pivot, net.plate_id(), i)),
+                    rim_phases,
                 };
                 out.push((segment, site));
             };
@@ -119,8 +129,18 @@ impl Site {
             d.sub(tip.scale(r)).len()
         }
     }
+    fn arc_theta(&self, p: Vec2) -> f64 {
+        let r = self.major - self.minor;
+        let d = p.sub(self.center).add(self.axis.scale(r));
+        d.dot(self.axis.perp())
+            .atan2(d.dot(self.axis))
+            .clamp(-FRAC_PI_3, FRAC_PI_3)
+    }
+    pub(super) fn arc_width(&self, p: Vec2) -> f64 {
+        self.minor * rim_factor(self.rim_phases, self.arc_theta(p), 0.68)
+    }
     pub(super) fn arc_rho(&self, p: Vec2) -> f64 {
-        self.arc_distance(p) / self.minor
+        self.arc_distance(p) / self.arc_width(p)
     }
     pub(super) fn arc_rings(
         &self,
@@ -128,24 +148,36 @@ impl Site {
         mut visit: impl FnMut(Vec2) -> Result<bool, RiverNetError>,
     ) -> Result<bool, RiverNetError> {
         let r = self.major - self.minor;
-        let w = self.minor + pad;
+        let max_w = self.minor + pad;
         let origin = self.center.sub(self.axis.scale(r));
         for (length, part) in [
-            (2. * FRAC_PI_3 * (r + w), 0),
-            (PI * w, 1),
-            (2. * FRAC_PI_3 * (r - w).max(0.), 2),
-            (PI * w, 3),
+            (2. * FRAC_PI_3 * (r + max_w), 0),
+            (PI * max_w, 1),
+            (2. * FRAC_PI_3 * (r - max_w).max(0.), 2),
+            (PI * max_w, 3),
         ] {
             let n = (length / 2.).ceil() as usize;
             for k in 0..n {
                 let t = k as f64 / n as f64;
                 let radial = |angle: f64| rotate_unit(self.axis, angle);
                 let p = match part {
-                    0 => origin.add(radial((2. * t - 1.) * FRAC_PI_3).scale(r + w)),
-                    2 => origin.add(radial((1. - 2. * t) * FRAC_PI_3).scale(r - w)),
+                    0 => {
+                        let angle = (2. * t - 1.) * FRAC_PI_3;
+                        let w = self.minor * rim_factor(self.rim_phases, angle, 0.68) + pad;
+                        origin.add(radial(angle).scale(r + w))
+                    }
+                    2 => {
+                        let angle = (1. - 2. * t) * FRAC_PI_3;
+                        let w = self.minor * rim_factor(self.rim_phases, angle, 0.68) + pad;
+                        if r <= w {
+                            continue;
+                        }
+                        origin.add(radial(angle).scale(r - w))
+                    }
                     _ => {
                         let a = if part == 1 { FRAC_PI_3 } else { -FRAC_PI_3 };
                         let offset = if part == 1 { t * PI } else { (t - 1.) * PI };
+                        let w = self.minor * rim_factor(self.rim_phases, a, 0.68) + pad;
                         origin
                             .add(radial(a).scale(r))
                             .add(radial(a + offset).scale(w))
@@ -153,7 +185,7 @@ impl Site {
                 };
                 // An expanded endcap can cross the opposite end for a small
                 // radius. Those hidden portions are not on the exterior ring.
-                if self.arc_distance(p) + 1e-7 >= w && !visit(p)? {
+                if self.arc_distance(p) + 1e-7 >= self.arc_width(p) + pad && !visit(p)? {
                     return Ok(false);
                 }
             }
@@ -236,22 +268,28 @@ mod tests {
             minor: 2.,
             depth: 2.,
             river: None,
+            rim_phases: [0., 0., 0.],
         };
         assert_eq!(s.arc_rho(s.center), 0.);
         // The centre of the circumcircle is dry, not an elliptical lake.
         assert!(s.arc_rho(s.center.sub(s.axis.scale(10.))) > 1.);
+        let mut widths = std::collections::BTreeSet::new();
         for pad in [0., 2., 4.] {
             let mut count = 0;
             assert!(
                 s.arc_rings(pad, |p| {
                     count += 1;
-                    assert!((s.arc_distance(p) - s.minor - pad).abs() < 1e-7);
+                    let w = s.arc_width(p);
+                    assert!((s.arc_distance(p) - w - pad).abs() < 1e-7);
+                    assert!((s.arc_rho(p) - (w + pad) / w).abs() < 1e-7);
+                    widths.insert((w * 1000.).round() as i64);
                     Ok(true)
                 })
                 .unwrap()
             );
             assert!(count > 20);
         }
+        assert!(widths.len() > 1, "ширина полумесяца должна меняться");
     }
     #[test]
     fn oxbow_reaches_chunk_query_with_clay_and_a_distinct_abi_type() {

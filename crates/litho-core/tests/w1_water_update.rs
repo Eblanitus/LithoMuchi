@@ -66,14 +66,22 @@ fn w_levels_and_s0_are_sane() {
     }
 }
 
-/// ВО0-1: раздел `water` (§6.9) — только у `v1-dev-w`. Прочие строки
+/// ВО0-1 / Д-145: раздел `water` (§6.9) и три W-настройки уклона/меандров
+/// русел (`channels.meander_plain`, `channels.plain_slope_max`,
+/// `channels.delta_slope_max`, Д-145) — только у `v1-dev-w`. Прочие строки
 /// канонической записи у неё те же, что у R2, поэтому хеши старых версий
 /// остаются прежними (их пины проверяет CI и `params.rs`).
 #[test]
 fn water_section_is_w_only() {
     let strip = |text: &str| {
         text.lines()
-            .filter(|line| !line.starts_with("version=") && !line.starts_with("water."))
+            .filter(|line| {
+                !line.starts_with("version=")
+                    && !line.starts_with("water.")
+                    && !line.starts_with("channels.meander_plain=")
+                    && !line.starts_with("channels.plain_slope_max=")
+                    && !line.starts_with("channels.delta_slope_max=")
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -90,6 +98,10 @@ fn water_section_is_w_only() {
             assert!(
                 !old.canonical_text().contains("water."),
                 "{version:?} получила раздел water ({mode:?})"
+            );
+            assert_eq!(
+                old.channels.plain_slope_max, r2.channels.plain_slope_max,
+                "{version:?} сдвинула plain_slope_max ({mode:?})"
             );
         }
         assert_ne!(w.params_hash(), r2.params_hash());

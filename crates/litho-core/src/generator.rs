@@ -268,6 +268,7 @@ impl WaterColumn {
             crate::hydrology::SurfaceKind::Swamp => 4,
             crate::hydrology::SurfaceKind::DryBasin => 5,
             crate::hydrology::SurfaceKind::DeferredWater => 6,
+            crate::hydrology::SurfaceKind::SaltLake => 7,
         }
     }
 
@@ -467,11 +468,20 @@ struct PlateLevels {
 
 /// Все родители звеньев сети (`mouth_node == source_node`), по индексу
 /// звена. O(N) по словарю «узел-рот → звенья».
+///
+/// Только мокрые `Channel` могут быть родителями других звеньев:
+/// - сухие `Wadi` не несут уровня воды и не должны опускать уровень реки;
+/// - рукава `Delta` делят `source_node == mouth_node == old.mouth_node` и
+///   замыкали бы цикл друг на друга; их единственный родитель — `parent_reach`.
 fn w_parents_of(net: &crate::drainage::RiverNet) -> Vec<Vec<usize>> {
+    use crate::channel::ReachKind;
     let channels = net.channels();
     let reaches = channels.reaches();
     let mut by_mouth: HashMap<usize, Vec<usize>> = HashMap::with_capacity(reaches.len());
     for (index, candidate) in reaches.iter().enumerate() {
+        if candidate.kind != ReachKind::Channel {
+            continue;
+        }
         by_mouth
             .entry(candidate.mouth_node)
             .or_default()
@@ -480,11 +490,17 @@ fn w_parents_of(net: &crate::drainage::RiverNet) -> Vec<Vec<usize>> {
     reaches
         .iter()
         .enumerate()
-        .map(|(index, reach)| {
-            by_mouth
+        .map(|(index, reach)| match reach.kind {
+            ReachKind::Wadi => Vec::new(),
+            ReachKind::Delta => reach
+                .parent_reach
+                .filter(|&p| p != index)
+                .into_iter()
+                .collect(),
+            ReachKind::Channel => by_mouth
                 .get(&reach.source_node)
                 .map(|list| list.iter().copied().filter(|&i| i != index).collect())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -498,6 +514,12 @@ struct WReachProfile {
     falls: falls::Falls,
     levels: Vec<Option<(f64, f64)>>,
     classes: Vec<crate::water_profile::SegmentClass>,
+    /// ВО6: излом уклона «горная → равнинная» — конус выноса.
+    fan: Vec<bool>,
+    /// В пределах 12 блоков вдоль русла от ступеньки уровня или неспокойного
+    /// потока: берег защищается на `level` (+1 бл. над водой), чтобы поток со
+    /// ступеньки не переливался через ровный берег `level - 1`.
+    near_step: Vec<bool>,
 }
 
 impl WReachProfile {
@@ -1870,6 +1892,11 @@ impl Generator {
                         .iter_mut()
                         .chain(channels_here.extra.iter_mut())
                     {
+                        if hit.reach_kind == crate::channel::ReachKind::Wadi {
+                            // ВО8: вади — сухое русло (`level_blocks = None`), мокрый профиль не считаем.
+                            hit.level_blocks = None;
+                            continue;
+                        }
                         let first = net.channels().reach_first_segment(hit.reach);
                         let index = hit.segment - first;
                         let profile = self.w_reach_profile(&levels, &net, hit.reach)?;
@@ -1904,6 +1931,8 @@ impl Generator {
                             hit.flow_class = flow;
                             hit.gp = class.gp;
                             hit.plunge_depth = depth;
+                            hit.alluvial_fan = profile.fan.get(index).copied().unwrap_or(false);
+                            hit.near_step = profile.near_step.get(index).copied().unwrap_or(false);
                         }
                     }
                 } else if let Some(hit) = channels_here.nearest.as_mut() {
@@ -2322,6 +2351,12 @@ impl Generator {
                     lowest = lowest.min(probe.macro_y.floor() - 1.0);
                 }
                 Some(lowest.floor().max(crate::height::SEA_LEVEL))
+            } else if lake.kind == crate::lake::LakeKind::DryBasin {
+                // ВО8: плайя — выравниваем дно по уровню нижнего узла + 1 бл.
+                let l = self.params.block.l_blocks;
+                let b = lake.center.sub(self.spawn_shift).scale(l);
+                self.w_probe_impl(b.x, b.z, ProbeClimate::HeightOnly)
+                    .map(|probe| (probe.macro_y.floor() + 1.0).max(crate::height::SEA_LEVEL))
             } else {
                 None
             };
@@ -2333,6 +2368,7 @@ impl Generator {
                 ),
                 LakeKind::InlandSea | LakeKind::SeaConnected => WaterBody::InlandSea,
                 LakeKind::Swamp => WaterBody::Swamp,
+                LakeKind::SaltLake => WaterBody::SaltLake,
                 _ => WaterBody::DryBasin,
             };
             levels.w_lake_bodies.push(body);
@@ -2349,7 +2385,10 @@ impl Generator {
         }
         let net = self.drainage_network(plate)?;
         let levels = self.w_plate_levels(plate, &net)?;
-        for i in 0..net.channels().reaches().len() {
+        for (i, reach) in net.channels().reaches().iter().enumerate() {
+            if reach.kind == crate::channel::ReachKind::Wadi {
+                continue;
+            }
             self.w_reach_profile(&levels, &net, i)?;
         }
         Ok(())
@@ -2386,6 +2425,8 @@ impl Generator {
                 falls: Default::default(),
                 levels: Vec::new(),
                 classes: Vec::new(),
+                fan: Vec::new(),
+                near_step: Vec::new(),
             });
         }
         let acc = source
@@ -2443,6 +2484,7 @@ impl Generator {
             last_sample = distance;
             sampled_indices.push(index);
         }
+        let reach_end = channels.reaches()[reach].end;
         let sample_station = |index: usize| {
             let (point, core_l, normal, _) = axis[index];
             let edge_l = 0.5 * core_l + water.bank_probe_blocks / l;
@@ -2463,6 +2505,23 @@ impl Generator {
                     if offset_l == 0.0 {
                         center = Some(probe);
                     }
+                }
+            }
+            // На концевом торце (`index == n - 1`) полукруг русла радиусом
+            // `half + bank_probe` выступает вперёд вдоль течения; проверяем
+            // переднюю кромку, чтобы свободный конец не повис над склоном.
+            if index == n - 1
+                && !matches!(
+                    reach_end,
+                    crate::channel::ReachEnd::Sea
+                        | crate::channel::ReachEnd::Confluence
+                        | crate::channel::ReachEnd::Handoff
+                )
+            {
+                let forward = Vec2::new(normal.z, -normal.x);
+                let (px, pz) = to_blocks(point.add(forward.scale(edge_l)));
+                if let Some(probe) = self.w_probe_impl(px, pz, ProbeClimate::HeightOnly) {
+                    bank = Some(bank.map_or(probe.macro_y, |old: f64| old.min(probe.macro_y)));
                 }
             }
             // п. 1: две пробы для ширины долины `Gp`, `R_v = h + 2 + R_wall`.
@@ -2498,7 +2557,10 @@ impl Generator {
                 all
             })
         } else {
-            sampled_indices.iter().map(|&idx| sample_station(idx)).collect()
+            sampled_indices
+                .iter()
+                .map(|&idx| sample_station(idx))
+                .collect()
         };
         let mut banks: Vec<Option<f64>> = vec![None; n];
         let mut targets: Vec<Option<f64>> = vec![None; n];
@@ -2508,8 +2570,10 @@ impl Generator {
             gp[index] = gp_max;
             if let Some(bank) = bank {
                 banks[index] = Some(bank);
-                // п. 2: цель — блок под низшим берегом, не ниже моря.
-                let target = bank.floor() - 1.0;
+                // Подняли зеркало на +1 блок: цель — уровень низшего берега
+                // (верхний блок воды = target - 1, на 1 блок ниже берега
+                // вместо 2-блочного окопа).
+                let target = bank.floor();
                 targets[index] = Some(target.max(sea));
             }
             if let Some(center) = center {
@@ -2523,6 +2587,9 @@ impl Generator {
                     aridity: center.aridity,
                     plateau: center.plateau,
                     slope: 0.0,
+                    width_blocks: axis[index].1 * self.params.block.l_blocks,
+                    // `WProbe.aridity` уже есть `R = PET/P` (§5.2).
+                    pet_over_precip: center.aridity,
                 });
             }
         }
@@ -2645,11 +2712,25 @@ impl Generator {
                 raw[i] = crate::water_profile::valley_class(valley_input, water);
             }
         }
-        let valley = crate::water_profile::smooth_valley_classes(
+        let mut valley = crate::water_profile::smooth_valley_classes(
             &cum_blocks,
             &raw,
             water.class_window_blocks,
         );
+        // ВО6: короткие переплетённые участки на перегибе уклона 1/128..1/32
+        // сглаживатель 64 бл. стирает в `Plain`/`Upland` — сохраняем их (Д-148).
+        for (dst, &src) in valley.iter_mut().zip(&raw) {
+            if src == crate::water_profile::ValleyClass::Braided {
+                *dst = src;
+            }
+        }
+        // ВО6: конус выноса — излом «горная V → равнинная» с падением уклона.
+        let mut fan = vec![false; n];
+        for i in 1..n {
+            fan[i] = valley[i - 1] == crate::water_profile::ValleyClass::MountainV
+                && valley[i] == crate::water_profile::ValleyClass::Plain
+                && slope[i] < 0.5 * slope[i - 1];
+        }
         // п. 7 / 6.3: класс потока сверху вниз; каскад глушит водопад.
         let mut classes = Vec::with_capacity(n - 1);
 
@@ -2660,6 +2741,32 @@ impl Generator {
                 flow,
                 gp: gp[i].unwrap_or(0.0),
             });
+        }
+        // Защита берегов в пределах 12 блоков вдоль русла от любой ступеньки
+        // зеркала (`floor(up) > floor(down)`) или неспокойного участка потока.
+        const STEP_GUARD_BLOCKS: f64 = 12.0;
+        let mut near_step = vec![false; n - 1];
+        let mut last_event = if entry.is_some_and(|e| e.floor() > level[0].floor()) {
+            0.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        for i in 0..n - 1 {
+            if level[i].floor() > level[i + 1].floor() || classes[i].flow != FlowClass::Calm {
+                near_step[i] = true;
+                last_event = cum_blocks[i + 1];
+            } else if cum_blocks[i] - last_event <= STEP_GUARD_BLOCKS {
+                near_step[i] = true;
+            }
+        }
+        let mut next_event = f64::INFINITY;
+        for i in (0..n - 1).rev() {
+            if level[i].floor() > level[i + 1].floor() || classes[i].flow != FlowClass::Calm {
+                near_step[i] = true;
+                next_event = cum_blocks[i];
+            } else if next_event - cum_blocks[i + 1] <= STEP_GUARD_BLOCKS {
+                near_step[i] = true;
+            }
         }
         // Зеркало сегмента: `(уровень в начале, уровень в конце)`; между ними
         // интерполяция по `along`, поэтому ступень ≤ 1 блок на блок русла.
@@ -2679,6 +2786,8 @@ impl Generator {
             starts,
             levels: segments,
             classes,
+            fan,
+            near_step,
         })
     }
 
@@ -2778,12 +2887,16 @@ impl Generator {
         {
             return Ok(*found);
         }
-        let entry = self.w_entry_level_inner(levels, net, reach, None)?;
-        levels
-            .w_entries
-            .lock()
-            .expect("уровни входа W не отравлены")
-            .insert(reach, entry);
+        let (entry, truncated) = self.w_entry_level_inner(levels, net, reach, None)?;
+        // Не кэшируем усечённый по глубине стека ответ, чтобы результат звена
+        // не зависел от порядка загрузки чанков.
+        if !truncated {
+            levels
+                .w_entries
+                .lock()
+                .expect("уровни входа W не отравлены")
+                .insert(reach, entry);
+        }
         Ok(entry)
     }
 
@@ -2791,20 +2904,22 @@ impl Generator {
     /// звено, которое строится прямо сейчас и чей конец уже известен.
     /// Без этой пометки подпор (п. 4) и вход звена (п. 8) собирали бы друг друга
     /// заново: `A → receiver(B) → entry(B) → parents incl. A → build(A)` — цикл.
+    /// Второй элемент кортежа — `true`, если обход соседей прерван лимитом
+    /// глубины межплитового стека.
     fn w_entry_level_inner(
         &self,
         levels: &PlateLevels,
         net: &crate::drainage::RiverNet,
         reach: usize,
         in_progress: Option<(usize, f64)>,
-    ) -> Result<Option<f64>, RiverNetError> {
+    ) -> Result<(Option<f64>, bool), RiverNetError> {
         let channels = net.channels();
         let Some(this) = channels.reaches().get(reach) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let source = this.source_node;
         let Some(&node) = net.nodes().get(source) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let mut best: Option<f64> = None;
         for &index in &levels.w_parents[reach] {
@@ -2816,10 +2931,41 @@ impl Generator {
         // this cell. Interior sources and local confluences need no neighbor
         // networks (or lake rings on those neighbors).
         if net.runoff().nodes()[source].inflow_mm_l2 <= 0.0 {
-            return Ok(best);
+            return Ok((best, false));
         }
         let own = self.drainage_topo(net.routing().plate())?;
         let wanted = |cell| cell == node.cell;
+        // Guard against cross-plate cycles (`A -> B -> A`) and overly deep
+        // inter-plate chains causing `STATUS_STACK_OVERFLOW` (`0xc00000fd`).
+        thread_local! {
+            static CROSS_PLATE_STACK: std::cell::RefCell<Vec<(u64, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        const MAX_CROSS_PLATE_DEPTH: usize = 16;
+        let this_key = (net.routing().plate_id(), reach);
+        let (entered, depth_limited) = CROSS_PLATE_STACK.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.contains(&this_key) {
+                (false, false)
+            } else if s.len() >= MAX_CROSS_PLATE_DEPTH {
+                (false, true)
+            } else {
+                s.push(this_key);
+                (true, false)
+            }
+        });
+        if !entered {
+            return Ok((best, depth_limited));
+        }
+        struct StackPopGuard;
+        impl Drop for StackPopGuard {
+            fn drop(&mut self) {
+                CROSS_PLATE_STACK.with(|stack| {
+                    stack.borrow_mut().pop();
+                });
+            }
+        }
+        let _guard = StackPopGuard;
         for plate in own.neighbors_touching(&wanted) {
             let topo = self.drainage_topo(&plate)?;
             if !topo.may_hand_to(&own, &wanted) {
@@ -2830,7 +2976,8 @@ impl Generator {
                 continue;
             };
             for (index, candidate) in other_net.channels().reaches().iter().enumerate() {
-                if candidate.end != crate::channel::ReachEnd::Handoff
+                if candidate.kind != crate::channel::ReachKind::Channel
+                    || candidate.end != crate::channel::ReachEnd::Handoff
                     || candidate.mouth_node != mouth
                 {
                     continue;
@@ -2841,7 +2988,7 @@ impl Generator {
                 }
             }
         }
-        Ok(best)
+        Ok((best, false))
     }
 
     /// п. 4 (6.3): уровень приёмника звена, блоки. Море — 63, озеро — его
@@ -2863,23 +3010,34 @@ impl Generator {
         };
         match this.end {
             crate::channel::ReachEnd::Sea => Ok(Some(crate::height::SEA_LEVEL)),
-            crate::channel::ReachEnd::Lake => {
+            crate::channel::ReachEnd::Lake
+            | crate::channel::ReachEnd::Endorheic
+            | crate::channel::ReachEnd::ClosedSurplus => {
                 let Some(last) = channels.reach_segments(reach).last() else {
                     return Ok(None);
                 };
+                // Если сглаживание Chaikin увело конец полилинии чуть наружу
+                // от контура озера, ищем приёмник напрямую по впадине `mouth_node`.
                 let index = net
                     .lakes()
                     .query(last.b.point)
                     .water_hit
-                    .map(|hit| hit.lake);
+                    .map(|hit| hit.lake)
+                    .or_else(|| {
+                        let dep = net.nodes().get(this.mouth_node)?.depression?;
+                        net.lakes()
+                            .lakes()
+                            .iter()
+                            .position(|lake| lake.depression == dep && lake.kind.has_water())
+                    });
                 Ok(index.and_then(|index| levels.lakes.get(index).copied().flatten()))
             }
             crate::channel::ReachEnd::Confluence => {
                 let mouth = this.mouth_node;
-                let next = channels
-                    .reaches()
-                    .iter()
-                    .position(|candidate| candidate.source_node == mouth);
+                let next = channels.reaches().iter().position(|candidate| {
+                    candidate.kind == crate::channel::ReachKind::Channel
+                        && candidate.source_node == mouth
+                });
                 let Some(next) = next else {
                     return Ok(None);
                 };
@@ -2891,7 +3049,7 @@ impl Generator {
                 // Звено `reach` уже строится, его конец — `this_end`.
                 let target = self.w_first_target(net, next);
                 let in_progress = this_end.map(|end| (reach, end));
-                let entry = self.w_entry_level_inner(levels, net, next, in_progress)?;
+                let (entry, _) = self.w_entry_level_inner(levels, net, next, in_progress)?;
                 let mut best: Option<f64> = None;
                 for value in [target, entry].into_iter().flatten() {
                     best = Some(best.map_or(value, |old: f64| old.min(value)));
@@ -3115,8 +3273,48 @@ impl Generator {
             self.seed,
             &self.params,
         );
-        let vanilla = hydrology::apply_fields(base, local_river, &terrain_water, &self.params);
-        let class = hydrology::classify_surface(class, &terrain_water, climate, &self.params);
+        let water_update = self.params.version.is_water_update();
+        let river_hydrology = HydrologySample {
+            channels: water.channels,
+            ..terrain_water
+        };
+        let river_mask_before_height = if water_update {
+            hydrology::river_biome_mask(&river_hydrology, &self.params)
+        } else {
+            0.0
+        };
+        let class_before_morpho = class;
+        let vanilla = if water_update {
+            hydrology::apply_fields_with_river_mask(
+                base,
+                local_river,
+                &terrain_water,
+                &self.params,
+                river_mask_before_height,
+            )
+        } else {
+            hydrology::apply_fields(base, local_river, &terrain_water, &self.params)
+        };
+        let class = if water_update {
+            hydrology::classify_surface_with_river_mask(
+                class,
+                &terrain_water,
+                climate,
+                &self.params,
+                true,
+                Some(morpho.values[5]),
+                river_mask_before_height,
+            )
+        } else {
+            hydrology::classify_surface_with_morpho(
+                class,
+                &terrain_water,
+                climate,
+                &self.params,
+                true,
+                Some(morpho.values[5]),
+            )
+        };
         let river = local_river.max(terrain_water.river);
         // I2-lite: долины режут русла/низкие озёра, а не каждая смена знака W.
         let pv = crate::math::lerp(pv_relief, -1.0, crate::math::clamp01(river));
@@ -3141,7 +3339,6 @@ impl Generator {
         } else {
             0.0
         };
-        let water_update = self.params.version.is_water_update();
         // W: biome C/E may describe water, but S0 must use the pre-water fields.
         let terrain = if water_update { base } else { vanilla };
         let shore_dist = if terrain.c <= self.params.climate.ocean_c_threshold {
@@ -3197,7 +3394,13 @@ impl Generator {
                     &self.params,
                 );
                 let micro_dy = dry.surface_y - macro_h.surface_y;
-                let cut = crate::height::with_water_w(macro_h, micro_dy, &water, &self.params);
+                let cut = crate::height::with_water_w_at(
+                    macro_h,
+                    micro_dy,
+                    &water,
+                    &self.params,
+                    Some((self.seed, x, z)),
+                );
                 let cut = crate::height::swamp_hummocks_w(
                     cut,
                     macro_h.surface_y,
@@ -3214,7 +3417,9 @@ impl Generator {
         } else {
             dry
         };
-        let height = pond.map_or(height, |p| p.apply(height, &self.params));
+        let height = pond.map_or(height, |p| {
+            p.apply_at(height, &self.params, x, z, self.seed)
+        });
         // К5 (Д-111): биом суши берётся по климату с вычетом температуры по
         // готовой высоте колонки. Рельеф и вода выше посчитаны по прежнему
         // климату и от этого шага не зависят.
@@ -3227,14 +3432,49 @@ impl Generator {
         // но с сушей над водой, остаётся сушей и идёт обычным путём.
         let is_water = is_ocean && class.is_ocean;
         let (climate, class, vanilla) = if is_water {
-            (*climate, class, vanilla)
+            if water_update {
+                // В открытом океане (`height.water_strength <= 0`) речная маска
+                // должна быть нулевой, чтобы не рисовать полосы `river` по морю.
+                let mask = if height.water_strength > 0.0 {
+                    hydrology::river_biome_mask_with_height(&river_hydrology, &height, &self.params)
+                } else {
+                    0.0
+                };
+                let vanilla = hydrology::apply_fields_with_river_mask(
+                    base,
+                    local_river,
+                    &terrain_water,
+                    &self.params,
+                    mask,
+                );
+                let class = hydrology::classify_surface_with_river_mask(
+                    class_before_morpho,
+                    &terrain_water,
+                    climate,
+                    &self.params,
+                    true,
+                    Some(morpho.values[5]),
+                    mask,
+                );
+                (*climate, class, vanilla)
+            } else {
+                (*climate, class, vanilla)
+            }
         } else {
             // Высота для вычета — крупная форма: без мелких бугров Д-057 и
             // без вреза русла. Иначе пояс мигал бы на каждом бугре у порога
             // и шёл тёплой лентой по дну горной долины.
+            // В `v1-dev-w` рельеф S0 строится от `terrain`, а не от сглаженного
+            // поймами `vanilla`: используем `terrain.c/e`, чтобы вычет температуры
+            // и защита горных биомов совпадали с реальной высотой горы.
+            let (shape_c, shape_e) = if water_update {
+                (terrain.c, terrain.e)
+            } else {
+                (vanilla.c, vanilla.e)
+            };
             let shape_y = crate::height::sample_micro(
-                vanilla.c,
-                vanilla.e,
+                shape_c,
+                shape_e,
                 pv_relief,
                 e_km,
                 morpho.values[6],
@@ -3252,12 +3492,46 @@ impl Generator {
             let recast = classify(&cooled, false, x, z, self.seed, &self.params);
             let (t, h) = crate::vanilla::temperature_humidity(&cooled, &recast, &self.params);
             let base = VanillaSample { t, h, ..base };
-            let vanilla = hydrology::apply_fields(base, local_river, &terrain_water, &self.params);
+            let river_mask = if water_update {
+                hydrology::river_biome_mask_with_height(&river_hydrology, &height, &self.params)
+            } else {
+                0.0
+            };
+            let vanilla = if water_update {
+                hydrology::apply_fields_with_river_mask(
+                    base,
+                    local_river,
+                    &terrain_water,
+                    &self.params,
+                    river_mask,
+                )
+            } else {
+                hydrology::apply_fields(base, local_river, &terrain_water, &self.params)
+            };
             // Д-118: горные биомы ванили — только на высокой горе (и снежные
             // склоны в снежном поясе); холм остаётся своим биомом.
             let vanilla =
                 crate::vanilla_biome::guard_mountain_biomes(vanilla, shape_y, &self.params);
-            let class = hydrology::classify_surface(recast, &terrain_water, &cooled, &self.params);
+            let class = if water_update {
+                hydrology::classify_surface_with_river_mask(
+                    recast,
+                    &terrain_water,
+                    &cooled,
+                    &self.params,
+                    true,
+                    Some(morpho.values[5]),
+                    river_mask,
+                )
+            } else {
+                hydrology::classify_surface_with_morpho(
+                    recast,
+                    &terrain_water,
+                    &cooled,
+                    &self.params,
+                    true,
+                    Some(morpho.values[5]),
+                )
+            };
             (cooled, class, vanilla)
         };
         Ok(SurfaceFields {
@@ -3366,9 +3640,7 @@ impl Generator {
                         continue;
                     }
                     let edge = (0..=2).any(|dj| {
-                        (0..=2).any(|di| {
-                            (di != 1 || dj != 1) && !grid[(j + dj) * side + (i + di)]
-                        })
+                        (0..=2).any(|di| (di != 1 || dj != 1) && !grid[(j + dj) * side + (i + di)])
                     });
                     if edge {
                         cells.push([i as u8, j as u8]);
@@ -4190,6 +4462,47 @@ impl Generator {
         full.world.height.river_flow
     }
 
+    /// Действующее мокрое речное звено в колонке: пропускает сухие `Wadi` и
+    /// предпочитает звено, чей уровень совпадает с `height.water_y`.
+    fn active_wet_river_hit(&self, full: &FullSample) -> Option<crate::channel::ChannelHit> {
+        let water = &full.world.hydrology;
+        let target_y = full.world.height.water_y;
+        let l = self.params.block.l_blocks;
+        let estuary = water.estuary.clamp(0.0, 1.0);
+        let mut best: Option<(bool, f64, crate::channel::ChannelHit)> = None;
+        for &hit in water
+            .channels
+            .nearest
+            .iter()
+            .chain(water.channels.extra.iter())
+        {
+            if hit.reach_kind == crate::channel::ReachKind::Wadi {
+                continue;
+            }
+            let Some(level) = hit.level_blocks else {
+                continue;
+            };
+            let w_blocks = (hit.core_l * l).max(1.0);
+            let half = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                1.25 * w_blocks
+            } else {
+                0.5 * w_blocks * (1.0 + estuary)
+            };
+            let matches = (level - target_y).abs() < 0.5 && hit.distance_l * l <= half + 2.0;
+            let dist = hit.distance_l;
+            let better = match best {
+                None => true,
+                Some((b_match, b_dist, _)) => {
+                    (matches && !b_match) || (matches == b_match && dist < b_dist)
+                }
+            };
+            if better {
+                best = Some((matches, dist, hit));
+            }
+        }
+        best.map(|(_, _, h)| h)
+    }
+
     /// ВО2-2: материал дна и берега по §7.5. Пятна глины берутся из отношения
     /// осадков, мха/туфа коснутся ВО4–ВО9; детерминированно для обоих режимов.
     fn water_materials(
@@ -4215,6 +4528,9 @@ impl Generator {
                 };
                 (BedMaterial::Mud, shore)
             }
+            // ВО8 (§7.2): солёное озеро — корка calcite 2–4 бл., песок.
+            // Плайя (DryBasin) — песок, пятна calcite, без воды.
+            SurfaceKind::SaltLake => (BedMaterial::Salt, BedMaterial::Salt),
             SurfaceKind::DryBasin | SurfaceKind::DeferredWater => {
                 (BedMaterial::Salt, BedMaterial::Salt)
             }
@@ -4233,21 +4549,35 @@ impl Generator {
                 }
             }
             SurfaceKind::River => {
-                let bed = match flow {
-                    FlowClass::Calm if full.climate.precip.ratio < 1.0 => BedMaterial::Clay,
-                    FlowClass::Calm => BedMaterial::Sand,
-                    FlowClass::Riffle => BedMaterial::Gravel,
-                    FlowClass::Rapid
-                    | FlowClass::Cascade
-                    | FlowClass::FallTop
-                    | FlowClass::Plunge => BedMaterial::Cobble,
-                };
-                let shore = if flow == FlowClass::Calm && dry {
-                    BedMaterial::Underwash
+                let near = self.active_wet_river_hit(full);
+                let braided = near
+                    .is_some_and(|h| h.valley_class == crate::water_profile::ValleyClass::Braided);
+                let fan = near.is_some_and(|h| h.alluvial_fan);
+                let mouth = full.world.hydrology.estuary > 0.0
+                    || near.is_some_and(|h| h.delta_strength > 0.0);
+                if braided || fan {
+                    // ВО6 (§7.5): гравий для braided и конусов выноса.
+                    (BedMaterial::Gravel, BedMaterial::Gravel)
+                } else if mouth {
+                    // ВО6 (§7.5): песок для дельт и эстуариев.
+                    (BedMaterial::Sand, BedMaterial::Sand)
                 } else {
-                    bed
-                };
-                (bed, shore)
+                    let bed = match flow {
+                        FlowClass::Calm if full.climate.precip.ratio < 1.0 => BedMaterial::Clay,
+                        FlowClass::Calm => BedMaterial::Sand,
+                        FlowClass::Riffle => BedMaterial::Gravel,
+                        FlowClass::Rapid
+                        | FlowClass::Cascade
+                        | FlowClass::FallTop
+                        | FlowClass::Plunge => BedMaterial::Cobble,
+                    };
+                    let shore = if flow == FlowClass::Calm && dry {
+                        BedMaterial::Underwash
+                    } else {
+                        bed
+                    };
+                    (bed, shore)
+                }
             }
             SurfaceKind::Land => (BedMaterial::None, BedMaterial::None),
         };
@@ -4261,9 +4591,28 @@ impl Generator {
         let water = &full.world.hydrology;
         let l = self.params.block.l_blocks;
         let beach = self.params.water.beach_blocks;
-        let river = water.channels.nearest.and_then(|hit| {
-            let edge = ((hit.distance_l - 0.5 * hit.core_l) * l - hit.bar_width(l)).max(0.0);
-            Some((edge, hit.level_blocks?, SurfaceKind::River, hit.flow_class))
+        let estuary = water.estuary.clamp(0.0, 1.0);
+        let river_hit = water
+            .channels
+            .nearest
+            .iter()
+            .chain(water.channels.extra.iter())
+            .filter(|hit| hit.reach_kind != crate::channel::ReachKind::Wadi)
+            .filter_map(|hit| {
+                let level = hit.level_blocks?;
+                let w_blocks = (hit.core_l * l).max(1.0);
+                let half = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                    1.25 * w_blocks
+                } else {
+                    0.5 * w_blocks * (1.0 + estuary)
+                };
+                let edge = (hit.distance_l * l - half - hit.bar_width(l)).max(0.0);
+                Some((edge, level, *hit))
+            })
+            .filter(|(d, y, _)| *d <= beach && *y >= crate::height::SEA_LEVEL)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let river = river_hit.map(|(edge, level, hit)| {
+            (edge, level, SurfaceKind::River, hit.flow_class, Some(hit))
         });
         let lake = water.lakes.shore_hit.and_then(|hit| {
             if !hit.kind.has_water() || hit.inside {
@@ -4272,14 +4621,15 @@ impl Generator {
             let kind = match hit.kind {
                 crate::lake::LakeKind::Lake => SurfaceKind::Lake,
                 crate::lake::LakeKind::Swamp => SurfaceKind::Swamp,
+                crate::lake::LakeKind::SaltLake => SurfaceKind::SaltLake,
                 _ => SurfaceKind::InlandSea,
             };
-            Some((hit.distance_l * l, hit.level_blocks?, kind, FlowClass::Calm))
+            Some((hit.distance_l * l, hit.level_blocks?, kind, FlowClass::Calm, None))
         });
-        let (_, level, kind, flow) = [river, lake]
+        let (_, level, kind, flow, chosen_hit) = [river, lake]
             .into_iter()
             .flatten()
-            .filter(|(d, y, _, _)| *d <= beach && *y >= crate::height::SEA_LEVEL)
+            .filter(|(d, y, _, _, _)| *d <= beach && *y >= crate::height::SEA_LEVEL)
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
         let rocky_lake = kind == SurfaceKind::Lake
             && water
@@ -4287,12 +4637,10 @@ impl Generator {
                 .shore_hit
                 .is_some_and(|lake| lake.body != WaterBody::Lake);
         Some((
-            if kind == SurfaceKind::River
-                && water.channels.nearest.is_some_and(|h| h.bank_bend() > 0.)
-            {
+            if kind == SurfaceKind::River && chosen_hit.is_some_and(|h| h.bank_bend() > 0.) {
                 BedMaterial::Sand
             } else if kind == SurfaceKind::River
-                && water.channels.nearest.is_some_and(|h| h.bank_bend() < 0.)
+                && chosen_hit.is_some_and(|h| h.bank_bend() < 0.)
                 && full.world.height.surface_y >= level + 2.
             {
                 BedMaterial::Underwash
@@ -4312,7 +4660,12 @@ impl Generator {
             ..WaterColumn::default()
         };
         if self.params.version.is_water_update() {
-            if let Some((material, level)) = full
+            if full.world.height.wet_kind == crate::hydrology::SurfaceKind::DryBasin {
+                column.kind = crate::hydrology::SurfaceKind::DryBasin;
+                column.body = WaterBody::DryBasin;
+                column.shore_mat = BedMaterial::Salt;
+                column.shore_level = surface.max(crate::height::SEA_LEVEL as i32) as u16;
+            } else if let Some((material, level)) = full
                 .world
                 .height
                 .point_shore
@@ -4371,13 +4724,28 @@ impl Generator {
             if !water_update {
                 return column;
             }
+            // Открытый океан уже отсечён в `height::with_water_w_at` (`natural_ocean`)
+            // и дополнительно проверяется `is_open_ocean` в `hmod/src/water.rs`;
+            // устьевые русла на суше и береговой мели отдаём с `level = 63` даже
+            // при глубоком вырезанном дне (`bed_y <= 61`), чтобы не терять проточность
+            // и раскраску дна устья.
             let flow = self.water_flow(&full);
             let bed = if matches!(flow, FlowClass::FallTop | FlowClass::Plunge) {
                 BedMaterial::Cobble
+            } else if self
+                .active_wet_river_hit(&full)
+                .is_some_and(|h| h.valley_class == crate::water_profile::ValleyClass::Braided)
+            {
+                BedMaterial::Gravel
             } else {
                 BedMaterial::Sand
             };
-            return column.with_details(flow, bed, BedMaterial::Sand);
+            let shore = if bed == BedMaterial::Gravel {
+                BedMaterial::Gravel
+            } else {
+                BedMaterial::Sand
+            };
+            return column.with_details(flow, bed, shore);
         }
         // NaN и «не выше моря» — одно и то же: колонка остаётся сушей (clippy:
         // neg_cmp_op_on_partial_ord не даёт писать `!(level > SEA_LEVEL)`).
@@ -4414,7 +4782,7 @@ impl Generator {
         use crate::water_profile::ValleyClass;
         column.wall_exempt = matches!(column.body, WaterBody::Tarn | WaterBody::Crater)
             || flow == FlowClass::FallTop
-            || full.world.hydrology.channels.nearest.is_some_and(|hit| {
+            || self.active_wet_river_hit(&full).is_some_and(|hit| {
                 kind == crate::hydrology::SurfaceKind::River
                     && matches!(
                         hit.valley_class,
@@ -4469,6 +4837,8 @@ mod tests {
                 Some((102., 101.)),
             ],
             classes: vec![],
+            fan: vec![],
+            near_step: vec![],
         };
         let at = |seg, t| {
             let (i, frac) = profile.locate(seg, t).unwrap();

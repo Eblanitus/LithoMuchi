@@ -27,6 +27,8 @@ pub enum LakeKind {
     ClosedSurplus,
     /// Дно ниже моря и связано с морским выходом: это не пресное озеро.
     SeaConnected,
+    /// ВО8: Солёное озеро в сухой зоне (R ≥ 2) с уровнем по балансу.
+    SaltLake,
 }
 
 impl LakeKind {
@@ -38,13 +40,14 @@ impl LakeKind {
             Self::DryBasin => "dry_basin",
             Self::ClosedSurplus => "closed_surplus",
             Self::SeaConnected => "sea_connected",
+            Self::SaltLake => "salt_lake",
         }
     }
 
     pub const fn has_water(self) -> bool {
         matches!(
             self,
-            Self::Lake | Self::InlandSea | Self::Swamp | Self::SeaConnected
+            Self::Lake | Self::InlandSea | Self::Swamp | Self::SeaConnected | Self::SaltLake
         )
     }
 }
@@ -110,6 +113,8 @@ pub struct LakeQuery {
     pub swamp: f64,
     pub dry_basin: f64,
     pub deferred_water: f64,
+    /// ВО8: солёное озеро (SaltLake).
+    pub salt_lake: f64,
     pub sea_depth_km: f64,
     pub networks_considered: usize,
 }
@@ -134,6 +139,7 @@ impl LakeQuery {
         self.swamp = self.swamp.max(other.swamp);
         self.dry_basin = self.dry_basin.max(other.dry_basin);
         self.deferred_water = self.deferred_water.max(other.deferred_water);
+        self.salt_lake = self.salt_lake.max(other.salt_lake);
     }
 }
 
@@ -266,10 +272,27 @@ impl LakeNetwork {
             };
             // Холодный пруд (T114, Ф6-В7, только R2): замкнутая впадина с холодным
             // годовым избытком получает уровень из объёма, а не остаётся сухой.
+            // ВО8: Солёные озёра и плайи в сухих зонах (R ≥ 2).
+            // Для замкнутых впадин в сухих зонах считаем уровень по балансу
+            // (closed_pond_level). Если уровень есть и площадь воды ≥ порога —
+            // это солёное озеро (SaltLake), иначе — плайя (DryBasin) без воды.
+            let is_arid = {
+                let mut pet_sum = 0.0;
+                let mut p_sum = 0.0;
+                let mut count = 0.0;
+                for &k in &members[d] {
+                    if nodes[k].in_plate {
+                        pet_sum += runoff.nodes()[k].pet_mm;
+                        p_sum += runoff.nodes()[k].p_mm;
+                        count += 1.0;
+                    }
+                }
+                count > 0.0 && p_sum > 0.0 && pet_sum / p_sum >= 2.0
+            };
             let level = level.or_else(|| {
                 if !matches!(depression.kind, DepressionKind::Closed)
                     || balance.storage_mm_l2 <= 0.0
-                    || params.version.is_water_update() // W closed ponds await the VO8 balance.
+                    || (params.version.is_water_update() && is_arid)
                     || !params.version.is_water_relief_r2()
                 {
                     return None;
@@ -287,10 +310,26 @@ impl LakeNetwork {
                 closed_pond_level(heights, area, balance.storage_mm_l2 * 1e-6)
                     .filter(|level| *level > 0.0)
             });
+            // ВО8: Для сухих зон (R ≥ 2) в v1-dev-w: если closed_pond_level
+            // дал уровень и это замкнутая впадина — используем его.
+            let level = if is_arid && params.version.is_water_update() {
+                if let Some(pond_level) = level {
+                    Some(pond_level)
+                } else if matches!(depression.kind, DepressionKind::Closed) && balance.storage_mm_l2 > 0.0 {
+                    let heights: Vec<f64> = members[d].iter().map(|&k| nodes[k].route_km).collect();
+                    closed_pond_level(heights, area, balance.storage_mm_l2 * 1e-6)
+                        .filter(|level| *level > 0.0)
+                } else {
+                    None
+                }
+            } else {
+                level
+            };
             let mut mask = vec![false; nodes.len()];
             let mut water_nodes = Vec::new();
-            if let Some(level) = level {
-                let water_level = if level <= 0.0 { 0.0 } else { level };
+            let mut level = level;
+            if let Some(lvl) = level {
+                let water_level = if lvl <= 0.0 { 0.0 } else { lvl };
                 let mut stack = vec![depression.bottom_node];
                 if nodes[depression.bottom_node].route_km <= water_level {
                     mask[depression.bottom_node] = true;
@@ -321,6 +360,25 @@ impl LakeNetwork {
                     }
                 }
                 water_nodes.sort_unstable();
+            }
+            // ВО8: в сухой зоне (R ≥ 2) в `v1-dev-w` замкнутая котловина с
+            // площадью воды ниже порога солёного озера (64 / 256 бл.²) не
+            // становится пресным озером — высыхает в плайю (`DryBasin`).
+            let l_blocks = params.block.l_blocks;
+            let saline_min_area_l2 = if params.mode == crate::mode::Mode::Gameplay {
+                64.0 / (l_blocks * l_blocks)
+            } else {
+                256.0 / (l_blocks * l_blocks)
+            };
+            let arid_dry_playa = params.version.is_water_update()
+                && is_arid
+                && !water_nodes.is_empty()
+                && level.is_some_and(|lvl| lvl > 0.0)
+                && (water_nodes.len() as f64 * area) < saline_min_area_l2;
+            if arid_dry_playa {
+                water_nodes.clear();
+                level = None;
+                mask.fill(false);
             }
             let has_water = !water_nodes.is_empty();
             if !has_water {
@@ -361,8 +419,14 @@ impl LakeNetwork {
                         .downstream
                         .is_some_and(|down| nodes[down].outlet == DrainageOutlet::Rift)
             });
+            let is_saline_lake = params.version.is_water_update()
+                && is_arid
+                && has_water
+                && water_area_l2 >= saline_min_area_l2;
             let kind = if !has_water {
-                if matches!(depression.kind, DepressionKind::Closed) && balance.storage_mm_l2 > 0.0
+                if !arid_dry_playa
+                    && matches!(depression.kind, DepressionKind::Closed)
+                    && balance.storage_mm_l2 > 0.0
                 {
                     LakeKind::ClosedSurplus
                 } else {
@@ -372,6 +436,8 @@ impl LakeNetwork {
                 LakeKind::SeaConnected
             } else if depth_km <= params.lakes.swamp_max_depth_km && humid {
                 LakeKind::Swamp
+            } else if is_saline_lake {
+                LakeKind::SaltLake
             } else if water_area_l2 > params.lakes.inland_sea_area_l2 {
                 LakeKind::InlandSea
             } else {
@@ -547,6 +613,14 @@ impl LakeNetwork {
                             out.inland_sea = shore_strength;
                             out.sea_depth_km = lake.max_depth_km;
                         }
+                    } else {
+                        out.deferred_water = out.deferred_water.max(shore_strength);
+                        out.dry_basin = out.dry_basin.max(shore_strength);
+                    }
+                }
+                LakeKind::SaltLake => {
+                    if r1 {
+                        out.salt_lake = out.salt_lake.max(shore_strength);
                     } else {
                         out.deferred_water = out.deferred_water.max(shore_strength);
                         out.dry_basin = out.dry_basin.max(shore_strength);

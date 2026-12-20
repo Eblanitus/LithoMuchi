@@ -1,0 +1,12 @@
+[package]
+name = "mod-litospherity"
+version = "0.2.0"
+edition = "2024"
+build = false
+
+[dependencies]
+# SDK API crate fetched into .horizon/sdk/ by `cargo horizon-mod` (the launcher
+# builds against its own copy of the same pinned build). Zero registry crates:
+# `litho-core` has no external dependencies, so no Cargo.lock pins are needed.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+litho-core = { path = "src/litho_core" }

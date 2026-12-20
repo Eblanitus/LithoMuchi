@@ -9,6 +9,7 @@
 use crate::hydrology::HydrologySample;
 use crate::math::{clamp, clamp01, lerp, piecewise, smoothstep};
 use crate::params::Params;
+use crate::water_profile::FlowClass;
 
 /// Уровень моря в блоках. Вертикаль Minecraft: 1 блок ≈ 1 м.
 pub const SEA_LEVEL: f64 = 63.0;
@@ -391,32 +392,111 @@ fn raise_bank(
     let land_y = height.surface_y;
     let l = params.block.l_blocks;
     let mut target = land_y;
-    let mut consider = |level: f64, distance_blocks: f64| {
+    let water_update = params.version.is_water_update();
+    let mut consider = |level: f64, distance_blocks: f64, guard_step: bool| {
         if !level.is_finite()
             || !distance_blocks.is_finite()
             || distance_blocks > h.bank_raise_blocks
         {
             return;
         }
-        let shortfall = level - land_y;
-        if shortfall > 0.0 && shortfall <= h.bank_raise_max_blocks {
-            target = target.max(level);
+        if water_update && level <= SEA_LEVEL {
+            return;
+        }
+        let raise_to = if water_update && !guard_step {
+            level - 1.0
+        } else {
+            level
+        };
+        let shortfall = raise_to - land_y;
+        // Высота непрерывная, а порог задан в блоках: нехватка 2.06 блока
+        // округляется до 2 блоков и добивается, иначе суша округляется на
+        // блок ниже зеркала и даёт протечку §4 п. 2. В `v1-dev-w` берег
+        // поднимается только вровень с верхним блоком воды (`level - 1`) на
+        // спокойных участках, и до `level` на ступеньках/перекатах.
+        if shortfall > 0.0 && shortfall.round() <= h.bank_raise_max_blocks {
+            target = target.max(raise_to);
         }
     };
-    if let Some(hit) = hydrology.channels.nearest {
-        if let Some(level) = hit.level_blocks {
-            // Расстояние — от кромки воды, у реки это `core/2` от оси.
-            let edge = 0.5 * hit.core_l * l;
-            consider(level, (hit.distance_l * l - edge).max(0.0));
+    if water_update {
+        let estuary = hydrology.estuary.clamp(0.0, 1.0);
+        let mut max_wet_level = f64::NEG_INFINITY;
+        for hit in hydrology
+            .channels
+            .nearest
+            .iter()
+            .chain(hydrology.channels.extra.iter())
+        {
+            if hit.reach_kind == crate::channel::ReachKind::Wadi {
+                continue;
+            }
+            if let Some(level) = hit.level_blocks {
+                let wb = (hit.core_l * l).max(1.0);
+                let half = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                    1.25 * wb
+                } else {
+                    0.5 * wb * (1.0 + estuary)
+                };
+                if hit.distance_l * l <= half + 8.0 {
+                    max_wet_level = max_wet_level.max(level);
+                }
+            }
         }
-    }
-    if let Some(hit) = hydrology.lakes.water_hit.filter(|hit| hit.inside) {
-        if let Some(level) = hit.level_blocks {
-            consider(level, hit.distance_l * l);
+        for hit in hydrology
+            .channels
+            .nearest
+            .iter()
+            .chain(hydrology.channels.extra.iter())
+        {
+            if hit.reach_kind == crate::channel::ReachKind::Wadi {
+                continue;
+            }
+            if let Some(level) = hit.level_blocks {
+                let wb = (hit.core_l * l).max(1.0);
+                let edge = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                    1.25 * wb
+                } else {
+                    0.5 * wb * (1.0 + estuary)
+                };
+                let confluence_step = max_wet_level.is_finite() && max_wet_level > level;
+                let guard = hit.flow_class != FlowClass::Calm || hit.near_step || confluence_step;
+                consider(level, (hit.distance_l * l - edge).max(0.0), guard);
+            }
+        }
+        if let Some(hit) = hydrology
+            .lakes
+            .water_hit
+            .filter(|hit| hit.inside && hit.kind.has_water())
+            .or_else(|| {
+                hydrology
+                    .lakes
+                    .shore_hit
+                    .filter(|hit| hit.kind.has_water())
+            })
+        {
+            if let Some(level) = hit.level_blocks {
+                consider(level, hit.distance_l * l, false);
+            }
+        }
+    } else {
+        if let Some(hit) = hydrology.channels.nearest {
+            if let Some(level) = hit.level_blocks {
+                // Расстояние — от кромки воды, у реки это `core/2` от оси.
+                let edge = 0.5 * hit.core_l * l;
+                consider(level, (hit.distance_l * l - edge).max(0.0), false);
+            }
+        }
+        if let Some(hit) = hydrology.lakes.water_hit.filter(|hit| hit.inside) {
+            if let Some(level) = hit.level_blocks {
+                consider(level, hit.distance_l * l, false);
+            }
         }
     }
     if target > land_y {
         height.surface_y = target;
+        if water_update {
+            height.bed_y = target;
+        }
         height.offset = (target - SURFACE_BASE) / OFFSET_SCALE;
     }
     height
@@ -444,12 +524,36 @@ pub fn with_water_w(
     water: &HydrologySample,
     params: &Params,
 ) -> HeightSample {
+    with_water_w_at(s0_macro, micro_dy, water, params, None)
+}
+
+/// ВВ3-2: вариант `with_water_w` с координатами и сидом мира. При заданном
+/// `sample_pos` край русла и дно получают 2D-вариацию (`fbm2_unit`), а `gate`
+/// микробугров выходит на полный за 2–6 блоков от воды. `None` — прежнее
+/// поведение до шума.
+#[allow(clippy::too_many_lines)]
+pub fn with_water_w_at(
+    s0_macro: HeightSample,
+    micro_dy: f64,
+    water: &HydrologySample,
+    params: &Params,
+    sample_pos: Option<(u64, f64, f64)>,
+) -> HeightSample {
     let w = &params.water;
     let h = &params.height;
     let l = params.block.l_blocks;
     let sea = SEA_LEVEL;
     let land_y = s0_macro.surface_y;
     let s0_full = land_y + micro_dy;
+    // Естественный океан: дно уже под морской водой (`y_top <= 61`, на `y = 62`
+    // стоит ванильная вода океана). На сухой береговой мели `61.5 < land_y < 63`
+    // устьевая река (`level <= sea`) обязана прорезать русло до моря, иначе
+    // перед заливом остаётся сухая перемычка-дамба `Y = 62..63`.
+    let has_high_lake = water
+        .lakes
+        .water_hit
+        .is_some_and(|hit| hit.inside && hit.level_blocks.is_some_and(|level| level > sea));
+    let natural_ocean = land_y <= sea - 1.5 && !has_high_lake;
     // Собираем звенья-кандидаты: ближайшее плюс до двух из коридора 6.5.
     let candidates = water
         .channels
@@ -457,21 +561,145 @@ pub fn with_water_w(
         .iter()
         .chain(water.channels.extra.iter());
     // Дубль ближайшего звена в `extra` допустим: min() от него не меняется.
-    let (gate_lo, gate_hi) = (w.gate_blocks[0], w.gate_blocks[1]);
+    let (mut gate_lo, mut gate_hi) = (w.gate_blocks[0], w.gate_blocks[1]);
+    if sample_pos.is_some() {
+        gate_lo = 2.0;
+        gate_hi = 6.0;
+    }
     let scientific = matches!(params.mode, crate::mode::Mode::Scientific);
-    let depth_min = 2.0_f64;
     let depth_max = if scientific { 8.0 } else { 5.0 };
-    let mut best = None; // (v_y, water_y, strength)
+    // Если рядом есть более высокий приток на слиянии, нижний берег в зоне
+    // стыка защищаем на `level` (+1 блок), чтобы поток со ступеньки не
+    // переливался в пойму.
+    let estuary_all = water.estuary.clamp(0.0, 1.0);
+    let mut max_wet_level = f64::NEG_INFINITY;
+    for hit in water
+        .channels
+        .nearest
+        .iter()
+        .chain(water.channels.extra.iter())
+    {
+        if hit.reach_kind == crate::channel::ReachKind::Wadi {
+            continue;
+        }
+        if let Some(lvl) = hit.level_blocks {
+            if land_y < sea && lvl > sea {
+                continue;
+            }
+            let wb = (hit.core_l * l).max(1.0);
+            let hb = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                1.25 * wb
+            } else {
+                0.5 * wb * (1.0 + estuary_all)
+            };
+            if hit.distance_l * l <= hb + 8.0 {
+                max_wet_level = max_wet_level.max(lvl);
+            }
+        }
+    }
+    // Защита русла и его 2-блочного берега от подреза чужой дальней поймой
+    // более низкой реки (`d_abs > bank_edge`): дальняя пойма/склон не может
+    // срезать дно или берег более высокого русла, но у самого слияния
+    // (`d_abs <= bank_edge`) нижняя река не ограничивается.
+    let mut protect_floor = f64::NEG_INFINITY;
+    for hit in water
+        .channels
+        .nearest
+        .iter()
+        .chain(water.channels.extra.iter())
+    {
+        if hit.reach_kind == crate::channel::ReachKind::Wadi {
+            continue;
+        }
+        if let Some(lvl) = hit.level_blocks {
+            if land_y < sea && lvl > sea {
+                continue;
+            }
+            let wb = (hit.core_l * l).max(1.0);
+            let hb = if hit.valley_class == crate::water_profile::ValleyClass::Braided {
+                1.25 * wb
+            } else {
+                0.5 * wb * (1.0 + estuary_all)
+            };
+            let be = hb + 2.0 + hit.bar_width(l);
+            let d = hit.distance_l * l;
+            if d <= be + 12.0 {
+                let steep_flow = matches!(
+                    hit.flow_class,
+                    FlowClass::Rapid | FlowClass::Cascade | FlowClass::FallTop
+                );
+                let guard = hit.flow_class != FlowClass::Calm
+                    || hit.near_step
+                    || (max_wet_level.is_finite() && max_wet_level > lvl);
+                let bank_h = if steep_flow {
+                    lvl + 1.0
+                } else if guard {
+                    lvl
+                } else {
+                    lvl - 1.0
+                };
+                let floor = bank_h - (d - be).max(0.0) * 0.5;
+                protect_floor = protect_floor.max(floor);
+            }
+        }
+    }
+    let mut best = None; // (v_y, water_y, strength, flow)
+    let mut best_key = f64::INFINITY;
+    let mut best_from_wadi = false;
+    let mut best_edge = None;
     let mut d_floor_min = f64::INFINITY;
     for hit in candidates {
+        // ВО8: Вади (сухое русло) — нет воды (level = NONE), плоское песчаное дно
+        // 4–10 бл., склон ~1:3, не поднимает рельеф выше S0.
+        let is_wadi = hit.reach_kind == crate::channel::ReachKind::Wadi;
+        if is_wadi {
+            let w_blocks = (hit.core_l * l).max(1.0);
+            let half = 0.5 * w_blocks; // Вади ширина 4-10 блоков
+            let d_abs = hit.distance_l * l;
+            if d_abs <= half + 6.0 {
+                d_floor_min = d_floor_min.min(d_abs - half);
+                let candidate = if d_abs <= half {
+                    // Плоское песчаное дно вади (ширина 4–10 бл.), ниже берега на 2 бл., не выше S0.
+                    (s0_full - 2.0).max(params.height.min_y)
+                } else {
+                    // Склон ~1:3 (подъем 1 блок на 3 блока вбок) обратно к S0.
+                    let slope_dist = d_abs - half;
+                    (s0_full - 2.0 + slope_dist / 3.0)
+                        .min(s0_full)
+                        .max(params.height.min_y)
+                };
+                // Сухое вади не должно перебивать уже найденную мокрую реку на слиянии.
+                if best.is_none() || (best_from_wadi && candidate < best_key) {
+                    best_key = candidate;
+                    best_from_wadi = true;
+                    best = Some((candidate, SEA_LEVEL, 0.0, FlowClass::Calm));
+                    best_edge = None;
+                }
+            }
+            continue;
+        }
         let Some(level) = hit.level_blocks else {
             continue;
         };
+        // На береговой мели `61.5 < land_y < 63.0` не ставим высокую воду > моря,
+        // но пропускаем устьевые русла `level <= sea`, чтобы они доходили до океана.
+        if land_y < sea && level > sea {
+            continue;
+        }
         let w_blocks = (hit.core_l * l).max(1.0);
-        let half = 0.5 * w_blocks;
+        let braided = hit.valley_class == crate::water_profile::ValleyClass::Braided;
+        // ВО6 (§4.3): эстуарий расширяет русло к морю без стен и протечек.
+        let estuary = water.estuary.clamp(0.0, 1.0);
+        // ВО6 (§6.5): широкое мелкое русло 2,5w; отмели внутри русла.
+        let half_base = if braided {
+            1.25 * w_blocks
+        } else {
+            0.5 * w_blocks * (1.0 + estuary)
+        };
+        let d_abs = hit.distance_l * l;
+        let half = half_base;
         let bend = hit.bank_bend();
         let bank_edge = half + 2.0 + hit.bar_width(l);
-        let d_abs = hit.distance_l * l;
         let fp = w.floodplain_w[hit.valley_class.table_index()] * w_blocks * (1. + bend.min(0.));
         let dp = d_abs - bank_edge;
         let d_floor = dp - fp;
@@ -485,28 +713,133 @@ pub fn with_water_w(
         } else {
             s_wall
         };
-        let candidate = if d_abs <= half {
-            // Ядро |d| ≤ w/2: параболическое дно под зеркалом.
-            let depth = hit.depth_blocks.clamp(depth_min, depth_max);
-            let shape = (1.0 - (2.0 * d_abs / w_blocks).powi(2)).max(0.35);
-            level - depth * shape
-        } else if d_abs <= bank_edge {
-            // Береговая полоса 2 блока: +1 над зеркалом (как пойма), чтобы на
-            // шаге уровня вниз на 1 блок берег нижней колонки не оказывался ниже
-            // зеркала верхней (п. 2 §4); у равнинной реки при w ≥ 8 — вал +1,
-            // если `S0` выше. `min(S0, v_y)` ниже не даёт береговой полосе
-            // поднимать естественную низкую сушу.
-            let mut y = level + 1.0;
-            let plain = hit.valley_class == crate::water_profile::ValleyClass::Plain;
-            if plain && w_blocks >= 8.0 && s0_full > level + 2.0 {
-                y += 1.0;
-            }
-            y
-        } else if dp <= fp {
-            // Пойма: +1 над зеркалом.
+        let confluence_step = max_wet_level.is_finite() && max_wet_level > level;
+        let steep_flow = matches!(
+            hit.flow_class,
+            FlowClass::Rapid | FlowClass::Cascade | FlowClass::FallTop
+        );
+        let guard_step = hit.flow_class != FlowClass::Calm || hit.near_step || confluence_step;
+        let bank_level = if steep_flow {
             level + 1.0
+        } else if guard_step {
+            level
+        } else {
+            level - 1.0
+        };
+        let mut base_key = None;
+        let candidate = if d_abs <= half {
+            if braided {
+                // Гравийные отмели внутри широкого русла с проточными рукавами
+                // вдоль берегов (`d_abs <= 0.8 * half`), чтобы река не рвалась
+                // на сухие поперечные перемычки.
+                let bar = if let Some((seed, x, z)) = sample_pos {
+                    let n = crate::noise::fbm2_unit(
+                        crate::seed::subseed(seed, "water.braided.bar"),
+                        x / 10.0,
+                        z / 10.0,
+                        1.0,
+                        2,
+                        0.5,
+                    );
+                    d_abs <= 0.78 * half && n > 0.25
+                } else {
+                    let phase = (hit.along * 12.0 / w_blocks.max(1.0)).fract();
+                    let cross = (d_abs / w_blocks.max(1.0)).fract();
+                    phase < 0.45 && (cross < 0.18 || cross > 0.82)
+                };
+                if bar {
+                    if sample_pos.is_some() {
+                        level.min(s0_full)
+                    } else {
+                        (level + 1.0).min(s0_full)
+                    }
+                } else if sample_pos.is_some() {
+                    (level - 2.0).max(h.min_y)
+                } else {
+                    level - 1.0
+                }
+            } else if hit.delta_strength > 0.0 {
+                // ВО6 (§4.3): низкий песчаный остров только в середине широкого
+                // рукава дельты (`d_abs <= 0.35 * half`), с непрерывными
+                // протоками по бокам; дно протоков полноценное (≤ level - 2).
+                let island = half >= 4.0
+                    && d_abs <= 0.35 * half
+                    && if let Some((seed, x, z)) = sample_pos {
+                        let n = crate::noise::fbm2_unit(
+                            crate::seed::subseed(seed, "water.delta.island"),
+                            x / 14.0,
+                            z / 14.0,
+                            1.0,
+                            2,
+                            0.5,
+                        );
+                        n > 0.28
+                    } else {
+                        let phase = (hit.along * 16.0 / w_blocks.max(1.0)).fract();
+                        phase < 0.35
+                    };
+                if island {
+                    level.min(s0_full)
+                } else {
+                    let depth = hit.depth_blocks.clamp(2.0, depth_max);
+                    let shape = (1.0 - (d_abs / half.max(1.0)).powi(2)).max(0.45);
+                    (level - depth * shape).max(h.min_y).min(level - 2.0)
+                }
+            } else {
+                // Ядро |d| ≤ half: параболическое дно под зеркалом. У истоков
+                // (`depth_blocks` сужен до 1.0) допускаем мелкое дно 1 блок.
+                let depth = hit.depth_blocks.clamp(1.0, depth_max);
+                let shape = (1.0 - (d_abs / half.max(0.5)).powi(2)).max(0.35);
+                let base = level - depth * shape;
+                base_key = Some(base);
+                if let Some((seed, x, z)) = sample_pos {
+                    // ВВ3-2: живое дно — 2D-шум ±1 блок, глубина в
+                    // [1, depth_max], дно всегда ≤ level − 1. Выбор русла
+                    // (какое звено ниже) идёт по дну без шума, иначе шум
+                    // может отдать колонку сухой пойме соседнего звена.
+                    let n = crate::noise::fbm2_unit(
+                        crate::seed::subseed(seed, "water.river.bed"),
+                        x / 12.0,
+                        z / 12.0,
+                        1.0,
+                        2,
+                        0.5,
+                    )
+                    .clamp(-1.0, 1.0);
+                    let carved = (depth * shape + n).clamp(1.0, depth_max);
+                    (level - carved).max(h.min_y).min(level - 1.0)
+                } else {
+                    base
+                }
+            }
+        } else if d_abs <= bank_edge {
+            // Береговая полоса: вровень с верхним блоком воды (`level - 1`) на
+            // плоских спокойных участках, `+0` (`level`) у 1-блочных ступенек и
+            // перекатов, `+1` (`level + 1`) на крутых порогах/каскадах, где зеркало
+            // падает на 1–2 блока за шаг по диагонали.
+            bank_level
+        } else if dp <= fp {
+            // Пойма: плавный подъём от `level - 1` до `level` на спокойных
+            // участках, и `bank_level` на ступеньках/порогах/каскадах.
+            if guard_step {
+                bank_level
+            } else {
+                let t = if fp > 0.0 {
+                    (dp / fp).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (level - 1.0) + smoothstep(0.0, 1.0, t)
+            }
         } else {
             let x = d_floor; // d' − fp ≥ 0
+            let bank_base = if steep_flow {
+                2.0
+            } else if guard_step {
+                1.0
+            } else {
+                0.0
+            };
             match hit.valley_class {
                 crate::water_profile::ValleyClass::Canyon => {
                     // Ступени каньона: +1 + H_step · ceil(x / L_step).
@@ -521,15 +854,16 @@ pub fn with_water_w(
                     }
                 }
                 _ => {
-                    // Обычный склон: +1 + s_eff·(d' − fp).
+                    // Обычный склон: непрерывный старт от края поймы (`level` на
+                    // спокойных участках, `level + 1` на спусках).
                     // A terrace is a cut into a tall wall, never a fill. The
                     // slope resumes after the ledge and rejoins Gp by R_wall.
                     let g = hit.gp - level;
                     let target = if g >= w.terrace_gorge_blocks && s_eff > 0. {
-                        let start = (w.terrace_height_blocks - 1.) / s_eff;
+                        let start = (w.terrace_height_blocks - bank_base) / s_eff;
                         let end = start + w.terrace_width_blocks;
                         if x < start || end >= w.wall_reach_blocks {
-                            1. + s_eff * x
+                            bank_base + s_eff * x
                         } else {
                             w.terrace_height_blocks
                                 + (x - end).max(0.)
@@ -538,32 +872,48 @@ pub fn with_water_w(
                                     )
                         }
                     } else {
-                        1. + s_eff * x
+                        bank_base + s_eff * x
                     };
                     level + target
                 }
             }
         };
+        // Дальняя сухая пойма/склон (`d_abs > bank_edge`) не должна подрезать
+        // русло и берег другой, более высокой реки.
+        let candidate = if d_abs > bank_edge && protect_floor.is_finite() {
+            candidate.max(protect_floor)
+        } else {
+            candidate
+        };
         // Кандидат участвует в min() безусловно: сравнение с S0 — ниже.
-        let pool = hit.plunge_depth >= 0.5;
+        // Котёл водопада за пределами русла (`d_abs > half`) может вырезать чашу
+        // только в суше не ниже зеркала (`land_y >= level`), не зависая в воздухе
+        // над более низким склоном.
+        let pool = hit.plunge_depth >= 0.5 && (d_abs <= half || land_y >= level);
+        let candidate_key = base_key.unwrap_or(candidate);
         let candidate = if pool {
             candidate.min(level - hit.plunge_depth.max(1.))
         } else {
             candidate
         };
-        let strength = if pool || d_abs <= half {
-            1.0
-        } else if dp <= 0.0 {
-            0.5
+        let candidate_key = if pool {
+            candidate_key.min(level - hit.plunge_depth.max(1.))
         } else {
-            0.0
+            candidate_key
         };
-        let take = match best {
-            Some((old, _, _, _)) => candidate < old,
-            None => true,
-        };
-        if take {
+        let strength = if pool || d_abs <= half { 1.0 } else { 0.0 };
+        let edge_info = (!braided && hit.delta_strength <= 0.0 && w_blocks >= 2.0).then_some((
+            half_base,
+            d_abs,
+            hit.depth_blocks,
+            level,
+            hit.flow_class,
+        ));
+        if best_from_wadi || candidate_key < best_key {
+            best_key = candidate_key;
+            best_from_wadi = false;
             best = Some((candidate, level, strength, hit.flow_class));
+            best_edge = edge_info;
         }
     }
     // ВО2-1 (§6.7): маска 3D-шума. Вода, берег, пойма и озеро плюс подушка
@@ -596,17 +946,61 @@ pub fn with_water_w(
         1.0
     };
     let mut surface = land_y + micro_dy * gate;
+    // ВВ3-2: неровный край русла наружу. Уже мокрое ядро и выбор русла
+    // (уровень/flow) остаются по чистой ширине, поэтому соседние колонки
+    // не перескакивают между звеньями и не дают неразмеченную ступень.
+    if let Some((seed, x, z)) = sample_pos {
+        if let Some((half_base, d_abs, depth_blocks, level, flow)) = best_edge {
+            if d_abs > half_base && !natural_ocean {
+                let amp = (0.22 * half_base).min(1.5);
+                let edge_n = crate::noise::fbm2_unit(
+                    crate::seed::subseed(seed, "water.river.edge"),
+                    x / 16.0,
+                    z / 16.0,
+                    1.0,
+                    2,
+                    0.5,
+                )
+                .clamp(-1.0, 1.0);
+                let half_eff = (half_base + amp * edge_n.max(0.0)).max(1.0);
+                if d_abs <= half_eff && surface >= level + 1.0 {
+                    let depth = depth_blocks.clamp(1.0, depth_max);
+                    let shape = (1.0 - (d_abs / half_base.max(0.5)).powi(2)).max(0.35);
+                    let n = crate::noise::fbm2_unit(
+                        crate::seed::subseed(seed, "water.river.bed"),
+                        x / 12.0,
+                        z / 12.0,
+                        1.0,
+                        2,
+                        0.5,
+                    )
+                    .clamp(-1.0, 1.0);
+                    let carved = (depth * shape + n).clamp(1.0, depth_max);
+                    let bed = (level - carved).max(h.min_y).min(level - 1.0);
+                    best = Some((bed, level, 1.0, flow));
+                }
+            }
+        }
+    }
     let mut water_y = sea;
     let mut cut = 0.0_f64;
     let mut river_flow = Default::default();
     if let Some((v_y, mirror, strength, flow)) = best {
-        surface = surface.min(v_y);
-        // A naturally deep channel is wet too: no fill or excavation is needed.
-        // A bank, even one cut down to its target, is not a sea-level channel.
-        if v_y < mirror && strength > 0.0 {
-            cut = strength;
-            water_y = mirror;
-            river_flow = flow;
+        // На естественном океанском дне речной вырез/подъём не применяем,
+        // но calm по коридору (d_floor_min) уже посчитан выше.
+        if !natural_ocean {
+            surface = surface.min(v_y);
+            // A naturally deep channel is wet too: no fill or excavation is needed.
+            // A bank, even one cut down to its target, is not a sea-level channel.
+            if v_y < mirror && strength >= 1.0 {
+                cut = strength;
+                water_y = mirror;
+                river_flow = flow;
+                // Подавленные отрицательные микробугры у воды не должны
+                // поднимать мокрое дно выше естественной суши `S0`: иначе
+                // §4 п. 5 видит насыпь там, где река лишь заполняет низину.
+                surface = surface.min(s0_full);
+            }
         }
     }
     let mut height = HeightSample {
@@ -624,6 +1018,9 @@ pub fn with_water_w(
         ..s0_macro
     };
     height.offset = (surface - SURFACE_BASE) / OFFSET_SCALE;
+    if natural_ocean {
+        return height;
+    }
     // §6.4: uncut macro surface decides islands and local lake depth.
     if let Some(hit) = water.lakes.water_hit.filter(|hit| hit.inside) {
         if let Some(mirror) = hit.level_blocks.filter(|level| land_y < *level) {
@@ -655,6 +1052,7 @@ pub fn with_water_w(
                     crate::hydrology::SurfaceKind::InlandSea
                 }
                 crate::lake::LakeKind::Swamp => crate::hydrology::SurfaceKind::Swamp,
+                crate::lake::LakeKind::SaltLake => crate::hydrology::SurfaceKind::SaltLake,
                 _ => crate::hydrology::SurfaceKind::Lake,
             };
             height.offset = (height.surface_y - SURFACE_BASE) / OFFSET_SCALE;
@@ -662,6 +1060,23 @@ pub fn with_water_w(
         }
     }
     if cut > 0.0 {
+        return height;
+    }
+    // ВО8: Плайя (DryBasin) — сухая котловина в сухой зоне. Выравниваем дно
+    // до min(S0, нижний узел + 1), без воды. Песок с пятнами calcite.
+    if let Some(hit) = water
+        .lakes
+        .shore_hit
+        .filter(|h| h.inside && matches!(h.kind, crate::lake::LakeKind::DryBasin))
+    {
+        // Flatten the bottom to the lowest node level or S0, whichever is lower
+        let flat_bottom = hit.level_blocks.map(|l| l.min(s0_full)).unwrap_or(s0_full);
+        height.surface_y = flat_bottom.min(s0_full).max(params.height.min_y);
+        height.bed_y = height.surface_y;
+        height.water_y = SEA_LEVEL;
+        height.water_strength = 0.0;
+        height.wet_kind = crate::hydrology::SurfaceKind::DryBasin;
+        height.offset = (height.surface_y - SURFACE_BASE) / OFFSET_SCALE;
         return height;
     }
     // Вода не выбрала колонку: добивка берега как в R2 (≤ `bank_raise_max_blocks`).
@@ -704,9 +1119,12 @@ pub(crate) fn swamp_hummocks_w(
         0.5,
     );
     // Симметричный fbm2_unit около 0; порог -0.10 даёт ~45 % окон воды (цель 35–55 %).
+    // В глубоких точках и в прорезанном через болото речном русле
+    // (`s0_macro_y < level - 1.4 || height.surface_y < level - 1.4`) сухую кочку
+    // не ставим — иначе она либо провалится ниже зеркала, либо перегородит реку.
     const POOL_THRESHOLD: f64 = -0.10;
-    if noise < POOL_THRESHOLD {
-        let depth = 1.0 + ((POOL_THRESHOLD - noise) / 0.90).clamp(0.0, 1.0);
+    if noise < POOL_THRESHOLD || s0_macro_y < level - 1.4 || height.surface_y < level - 1.4 {
+        let depth = 1.0 + ((POOL_THRESHOLD - noise).max(0.0) / 0.90).clamp(0.0, 1.0);
         let bed = s0_macro_y.min(level - 1.0 - depth).max(params.height.min_y);
         height.surface_y = bed;
         height.bed_y = bed;
@@ -915,14 +1333,36 @@ mod tests {
             0.0,
         ));
         let cut = with_water_w(s0(70.0), 0.0, &hydro, &p);
-        assert_eq!(cut.surface_y, 68.0);
+        assert_eq!(cut.surface_y, 66.0);
         assert_eq!(cut.water_strength, 0.0);
-        // Нехватку в 1 блок добивает raise_bank (до 67), а глубокую низину
-        // (> 2 блоков ниже зеркала) береговая полоса не поднимает.
-        let near_low = with_water_w(s0(66.0), 0.0, &hydro, &p);
-        assert_eq!(near_low.surface_y, 67.0);
-        let far_low = with_water_w(s0(64.0), 0.0, &hydro, &p);
-        assert_eq!(far_low.surface_y, 64.0);
+        // Нехватку добивает raise_bank только вровень с верхним блоком воды
+        // (`level - 1 = 66`), а глубокую низину (> 2 бл.) не поднимает.
+        let near_low = with_water_w(s0(65.0), 0.0, &hydro, &p);
+        assert_eq!(near_low.surface_y, 66.0);
+        let far_low = with_water_w(s0(63.0), 0.0, &hydro, &p);
+        assert_eq!(far_low.surface_y, 63.0);
+    }
+
+    #[test]
+    fn w_river_does_not_claim_or_cut_open_ocean_floor() {
+        use crate::water_profile::ValleyClass::Plain;
+        let p = params_w(Mode::Gameplay);
+        let mut hydro = HydrologySample::default();
+        // Русло с зеркалом ниже моря и эстуарное расширение на океанской колонке.
+        hydro.channels.nearest = Some(w_hit(8.0, 0.0, 58.0, Plain, 0.0));
+        hydro.estuary = 1.0;
+        let ocean = with_water_w(s0(60.0), 0.0, &hydro, &p);
+        assert_eq!(ocean.water_y, SEA_LEVEL);
+        assert_eq!(ocean.water_strength, 0.0);
+        assert_eq!(ocean.wet_kind, crate::hydrology::SurfaceKind::Land);
+        assert_eq!(ocean.surface_y, 60.0);
+        // Русло выше моря поверх океанской колонки тоже не поднимает воду.
+        hydro.channels.nearest = Some(w_hit(8.0, 0.0, 70.0, Plain, 0.0));
+        let raised = with_water_w(s0(60.0), 0.0, &hydro, &p);
+        assert_eq!(raised.water_y, SEA_LEVEL);
+        assert_eq!(raised.water_strength, 0.0);
+        assert_eq!(raised.wet_kind, crate::hydrology::SurfaceKind::Land);
+        assert_eq!(raised.surface_y, 60.0);
     }
 
     #[test]
@@ -938,11 +1378,11 @@ mod tests {
             0.0,
         ));
         let cut = with_water_w(s0(90.0), 7.0, &hydro, &p);
-        assert_eq!(cut.surface_y, 71.0, "пойма: +1 над зеркалом");
+        assert!((69.0..=70.0).contains(&cut.surface_y), "пойма: плавный подъём от level-1 до level, получено {}", cut.surface_y);
         assert_eq!(cut.water_strength, 0.0, "пойма — суша");
         assert_eq!(cut.water_y, SEA_LEVEL);
         // Микробугры у воды гаснут: gate=0 (d_floor < 0).
-        assert_eq!(cut.offset, (71.0 - SURFACE_BASE) / OFFSET_SCALE);
+        assert_eq!(cut.offset, (cut.surface_y - SURFACE_BASE) / OFFSET_SCALE);
     }
 
     #[test]
@@ -993,7 +1433,7 @@ mod tests {
         let fp = p.water.floodplain_w[Plain.table_index()] * 8.;
         let slope = ((hit.gp - 81.) / p.water.wall_reach_blocks)
             .max(p.water.wall_slope[Plain.table_index()]);
-        let start = (p.water.terrace_height_blocks - 1.) / slope;
+        let start = p.water.terrace_height_blocks / slope;
         for extra in [0.2, 0.8] {
             hit.distance_l =
                 (6. + fp + start + extra * p.water.terrace_width_blocks) / p.block.l_blocks;
@@ -1030,10 +1470,10 @@ mod tests {
             crate::water_profile::ValleyClass::Plain,
             0.0,
         ));
-        // Рядом с руслом (d_floor < 0) микробугры выключены, но поверхность
-        // выравнивается полкой поймы (71).
+        // Рядом с руслом (d_floor < 0) микробугры выключены, поверхность
+        // выравнивается плавной поймой (level-1..level).
         let cut = with_water_w(s0(90.0), 7.0, &hydro, &p);
-        assert_eq!(cut.surface_y, 71.0);
+        assert!((69.0..=70.0).contains(&cut.surface_y), "{}", cut.surface_y);
     }
 
     fn lake_level(level_km: f64, max_depth_km: f64, level: Option<f64>) -> crate::lake::LakeHit {
@@ -1383,6 +1823,9 @@ mod tests {
             flow_class: crate::water_profile::FlowClass::Calm,
             plunge_depth: 0.,
             gp: 0.0,
+            alluvial_fan: false,
+            reach_kind: crate::channel::ReachKind::Channel,
+            near_step: false,
         }
     }
 
@@ -1538,7 +1981,7 @@ mod tests {
                 high: true,
                 rift: false,
             });
-            let s0_y = 78.5;
+            let s0_y = 79.2;
             let base = HeightSample {
                 surface_y: s0_y,
                 bed_y: s0_y,
@@ -1575,5 +2018,192 @@ mod tests {
                 "доля воды болота {share:.3} вне 0.35..=0.55 для {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn vo6_braided_bed_is_wide_shallow_with_plus_one_bars() {
+        let p = params_w(Mode::Gameplay);
+        let s0 = s0(90.0);
+        let mut water = HydrologySample::default();
+        let mut hit = w_hit(
+            16.0,
+            0.0,
+            80.0,
+            crate::water_profile::ValleyClass::Braided,
+            0.0,
+        );
+        hit.along = 0.01;
+        water.channels.nearest = Some(hit);
+        let bar = with_water_w(s0, 0.0, &water, &p);
+        assert!(bar.surface_y <= s0.surface_y + 1e-9, "отмель не выше S0");
+        assert_eq!(bar.surface_y, 81.0, "отмель +1 над зеркалом 80");
+        // Промывка между отмелями: дно на 1 блок ниже зеркала.
+        let mut wet = water;
+        let mut wet_hit = wet.channels.nearest.unwrap();
+        wet_hit.along = 0.9;
+        wet.channels.nearest = Some(wet_hit);
+        let at_center = with_water_w(s0, 0.0, &wet, &p);
+        assert!(at_center.water_strength > 0.0);
+        assert_eq!(at_center.surface_y, 79.0, "глубина русла 1 блок");
+        assert_eq!(at_center.river_flow, crate::water_profile::FlowClass::Calm);
+        let again = with_water_w(s0, 0.0, &wet, &p);
+        assert_eq!(again, at_center, "профиль детерминирован");
+        // Вне расширенного русла (2,5w) берег не выходит за уровень S0.
+        let mut far = water;
+        far.channels.nearest = Some(w_hit(
+            16.0,
+            22.0,
+            80.0,
+            crate::water_profile::ValleyClass::Braided,
+            0.0,
+        ));
+        let outer = with_water_w(s0, 0.0, &far, &p);
+        assert!(outer.surface_y <= s0.surface_y + 1e-9);
+        let fw = p.water.floodplain_w[crate::water_profile::ValleyClass::Braided.table_index()];
+        assert_eq!(fw, 1.0);
+        assert_eq!(
+            p.water.wall_slope[crate::water_profile::ValleyClass::Braided.table_index()],
+            0.7
+        );
+    }
+
+    #[test]
+    fn vo6_alluvial_fan_does_not_raise_terrain() {
+        let p = params_w(Mode::Gameplay);
+        let s0 = s0(90.0);
+        let mut water = HydrologySample::default();
+        let mut hit = w_hit(
+            12.0,
+            4.0,
+            80.0,
+            crate::water_profile::ValleyClass::Plain,
+            0.0,
+        );
+        hit.alluvial_fan = true;
+        water.channels.nearest = Some(hit);
+        let out = with_water_w(s0, 0.0, &water, &p);
+        assert!(
+            out.surface_y <= s0.surface_y + 1e-9,
+            "конус не поднимает рельеф"
+        );
+        assert_eq!(out.bed_y, out.surface_y);
+    }
+
+    #[test]
+    fn vo6_delta_island_bar_never_exceeds_s0() {
+        let p = params_w(Mode::Gameplay);
+        let s0 = s0(65.0);
+        let mut water = HydrologySample::default();
+        let mut hit = w_hit(
+            10.0,
+            0.0,
+            63.0,
+            crate::water_profile::ValleyClass::Plain,
+            0.0,
+        );
+        hit.delta_strength = 1.0;
+        hit.along = 0.01;
+        water.channels.nearest = Some(hit);
+        let out = with_water_w(s0, 0.0, &water, &p);
+        assert!(out.surface_y <= s0.surface_y + 1e-9);
+    }
+
+    #[test]
+    fn vo8_wadi_flat_bed_and_slope_never_exceed_s0() {
+        let p = params_w(Mode::Gameplay);
+        let s0 = s0(80.0);
+        let mut water = HydrologySample::default();
+        let mut hit = w_hit(
+            6.0,
+            0.0,
+            80.0,
+            crate::water_profile::ValleyClass::Plain,
+            0.0,
+        );
+        hit.reach_kind = crate::channel::ReachKind::Wadi;
+        hit.level_blocks = None;
+        water.channels.nearest = Some(hit);
+        let center = with_water_w(s0, 0.0, &water, &p);
+        assert_eq!(
+            center.surface_y, 78.0,
+            "плоское дно вади на 2 блока ниже S0"
+        );
+        assert_eq!(center.water_strength, 0.0, "вади сухое");
+
+        let mut slope_hit = hit;
+        slope_hit.distance_l = 6.0 / p.block.l_blocks; // half=3.0, slope_dist=3.0 => +1.0
+        water.channels.nearest = Some(slope_hit);
+        let bank = with_water_w(s0, 0.0, &water, &p);
+        assert_eq!(
+            bank.surface_y, 79.0,
+            "склон 1:3 поднимает на 1 блок за 3 блока"
+        );
+        assert!(bank.surface_y <= s0.surface_y + 1e-9);
+    }
+
+    #[test]
+    fn vo8_salt_lake_and_playa_codes_and_materials() {
+        use crate::water_profile::{BedMaterial, WaterBody};
+        assert_eq!(WaterBody::SaltLake.name(), "salt_lake");
+        assert_eq!(WaterBody::SaltLake.code(), 17);
+        assert_eq!(WaterBody::SaltLake.point_material(), BedMaterial::Salt);
+        assert_ne!(WaterBody::SaltLake.code(), WaterBody::RiftLake.code());
+    }
+
+    #[test]
+    fn vv3_edge_noise_is_deterministic_and_guards_low_banks() {
+        use crate::water_profile::ValleyClass::Plain;
+        let p = params_w(Mode::Gameplay);
+        let mut hydro = HydrologySample::default();
+        hydro.channels.nearest = Some(w_hit(16.0, 8.8, 70.0, Plain, 0.0));
+        let sample =
+            |y: f64, x: f64, z: f64| with_water_w_at(s0(y), 0.0, &hydro, &p, Some((7, x, z)));
+        let same = sample(90.0, 13.0, -5.0);
+        assert_eq!((same.surface_y, same.water_strength), {
+            let again = sample(90.0, 13.0, -5.0);
+            (again.surface_y, again.water_strength)
+        });
+        let mut wet = false;
+        let mut dry = false;
+        for k in 0..512 {
+            let out = sample(90.0, k as f64 * 1.7, 0.0);
+            wet |= out.water_strength > 0.0;
+            dry |= out.water_strength == 0.0;
+        }
+        assert!(wet && dry, "шум края должен менять границу воды");
+        for k in 0..512 {
+            let out = sample(70.0, k as f64 * 1.7, 0.0);
+            assert_eq!(out.water_strength, 0.0, "низкий берег нельзя заливать");
+            assert!(out.surface_y >= 69.0, "протечка ниже воды: {:?}", out.surface_y);
+        }
+    }
+
+    #[test]
+    fn vv3_living_bed_stays_below_mirror_and_within_depth() {
+        use crate::water_profile::ValleyClass::Plain;
+        let p = params_w(Mode::Gameplay);
+        let mut hydro = HydrologySample::default();
+        hydro.channels.nearest = Some(w_hit(8.0, 0.0, 70.0, Plain, 0.0));
+        let mut min_bed = f64::INFINITY;
+        let mut max_bed = f64::NEG_INFINITY;
+        for k in 0..256 {
+            let out = with_water_w_at(s0(90.0), 0.0, &hydro, &p, Some((11, k as f64 * 2.3, 4.0)));
+            assert!(out.surface_y <= 70.0 - 1.0 + 1e-9);
+            assert!(out.surface_y >= 70.0 - 5.0 - 1e-9);
+            min_bed = min_bed.min(out.surface_y);
+            max_bed = max_bed.max(out.surface_y);
+        }
+        assert!(max_bed - min_bed > 0.05, "дно должно быть живым");
+    }
+
+    #[test]
+    fn vv3_micro_gate_ramps_by_six_blocks() {
+        use crate::water_profile::ValleyClass::Plain;
+        let p = params_w(Mode::Gameplay);
+        let mut hydro = HydrologySample::default();
+        hydro.channels.nearest = Some(w_hit(8.0, 36.0, 70.0, Plain, 0.0));
+        let quick = with_water_w_at(s0(65.0), 7.0, &hydro, &p, Some((1, 0.0, 0.0)));
+        let old = with_water_w(s0(65.0), 7.0, &hydro, &p);
+        assert!(quick.surface_y > old.surface_y + 1.0);
     }
 }

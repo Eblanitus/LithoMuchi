@@ -369,6 +369,8 @@ pub struct ChannelParams {
     pub mirror_step_blocks: f64,
     /// T145: каскад на крутых участках: минимальная длина между ступенями.
     pub mirror_cascade_step_blocks: f64,
+    /// ВО8: минимальная площадь водосбора для вади (число узлов/upstream area).
+    pub wadi_min_upstream_nodes: usize,
 }
 
 /// T114: озёра и котловины поверх впадин T110 и баланса T111.
@@ -1184,6 +1186,8 @@ pub struct WaterUpdateParams {
     pub floodplain_w: [f64; 6],
     /// Уклон склона долины `s_wall` по классам.
     pub wall_slope: [f64; 6],
+    /// ВО6: braided (класс 4) живёт только в `v1-dev-w`.
+    pub braided_enabled: bool,
     /// Дальность склона долины `R_wall`, блоки (32 / 64).
     pub wall_reach_blocks: f64,
     /// Ступень каньона: высота и через сколько блоков (6/2, 10/3).
@@ -1483,6 +1487,8 @@ impl Params {
                     Mode::Gameplay => 16.0,
                     Mode::Scientific => 32.0,
                 },
+                // ВО8: порог площади водосбора для вади (узлов вверх по течению).
+                wadi_min_upstream_nodes: 50,
             },
             lakes: LakeParams {
                 inland_sea_area_l2: 1.0,
@@ -1657,6 +1663,7 @@ impl Params {
                     [5.0, 1.5, 0.0, 2.0, 0.5, 1.0]
                 },
                 wall_slope: [0.5, 1.0, 1.5, 1.0, 0.5, 0.7],
+                braided_enabled: version.is_water_update(),
                 wall_reach_blocks: if game { 32.0 } else { 64.0 },
                 canyon_step_blocks: if game { 6.0 } else { 10.0 },
                 canyon_step_every: if game { 2.0 } else { 3.0 },
@@ -2518,6 +2525,7 @@ impl Params {
                 writeln!(w, "water.slope_edges={:?}", wa.slope_edges).unwrap();
                 writeln!(w, "water.floodplain_w={:?}", wa.floodplain_w).unwrap();
                 writeln!(w, "water.wall_slope={:?}", wa.wall_slope).unwrap();
+                writeln!(w, "water.braided_enabled={}", wa.braided_enabled).unwrap();
                 writeln!(w, "water.gate_blocks={:?}", wa.gate_blocks).unwrap();
                 writeln!(w, "water.calm_blocks={:?}", wa.calm_blocks).unwrap();
                 writeln!(

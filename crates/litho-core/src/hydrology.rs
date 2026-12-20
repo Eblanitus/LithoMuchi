@@ -5,7 +5,7 @@
 //! океанский, болото — E6. Высокое озеро до R2 не притворяется водой на море:
 //! сохраняется честно помеченный запасной путь «сухая котловина / болото».
 
-use crate::channel::{ChannelQuery, ReachEnd};
+use crate::channel::{ChannelQuery, ReachEnd, ReachKind};
 use crate::classify::{
     ClassSample, VanillaCell, allowed_rows, middle_cell, ocean_cell, step_toward,
 };
@@ -27,6 +27,8 @@ pub enum SurfaceKind {
     DryBasin,
     /// Вода диагностики T114 есть, но её уровень требует R2. В полях только суша.
     DeferredWater,
+    /// ВО8: солёное озеро (замкнутая котловина при R ≥ 2 с уровнем по балансу).
+    SaltLake,
 }
 
 impl SurfaceKind {
@@ -39,6 +41,7 @@ impl SurfaceKind {
             Self::Swamp => "swamp",
             Self::DryBasin => "dry_basin",
             Self::DeferredWater => "deferred_water",
+            Self::SaltLake => "salt_lake",
         }
     }
 }
@@ -116,6 +119,11 @@ pub fn validate(params: &Params) -> Result<(), RiverNetError> {
     Ok(())
 }
 
+/// ВО6 (§4.3): сила дельты в ближайшем рукаве (для биома устья).
+pub fn channels_delta(sample: &HydrologySample) -> f64 {
+    sample.channels.delta
+}
+
 /// Чистое разрешение геометрии T113/T114. Максимумы силы не смешиваются с
 /// типом другой поверхности: water_hit и shore_hit выбраны детерминированно.
 pub fn resolve(
@@ -186,6 +194,12 @@ pub fn resolve_with_limit(
                 && hit.level_km.is_some_and(|level| level <= r1_max_km)
         }) {
         SurfaceKind::InlandSea
+    } else if lakes.salt_lake > 0.0
+        || inside.is_some_and(|hit| {
+            hit.kind == LakeKind::SaltLake && hit.level_km.is_some_and(|level| level <= r1_max_km)
+        })
+    {
+        SurfaceKind::SaltLake
     } else if lakes.river_lake > 0.0
         || inside.is_some_and(|hit| {
             hit.kind == LakeKind::Lake && hit.level_km.is_some_and(|level| level <= r1_max_km)
@@ -238,7 +252,12 @@ pub fn resolve_with_limit(
     let dry = smoothstep(h.gallery_dry_r_lo, h.gallery_dry_r_hi, climate.precip.ratio);
     let land = smoothstep(0.0, 0.05, climate.surface.e_km);
     out.gallery = clamp01(channels.gallery * dry * land);
-    if out.kind == SurfaceKind::Land && out.river > 0.0 {
+    let river_kind = if params.version.is_water_update() {
+        river_biome_mask(&out, params) > 0.0
+    } else {
+        out.river > 0.0
+    };
+    if out.kind == SurfaceKind::Land && river_kind {
         out.kind = SurfaceKind::River;
     }
     out.river = clamp01(out.river);
@@ -249,6 +268,101 @@ pub fn resolve_with_limit(
     out.dry_basin = clamp01(out.dry_basin);
     out.estuary = clamp01(out.estuary);
     out
+}
+
+/// ВВ1: узкая биомная маска реки для `v1-dev-w`.
+///
+/// В отличие от широкого `HydrologySample::river` (коридор `channel_fade_l`
+/// в 56 блоков), маска держится русла с уровнями R2 и его берега: ядро
+/// `half`, кромка `+2` блока, затухание ещё на `6` блоков. Вади и русла без
+/// уровней маску не получают; низкое речное озеро (`river_lake`) входит в неё.
+pub fn river_biome_mask(sample: &HydrologySample, params: &Params) -> f64 {
+    let mut mask: f64 = if sample.lakes.river_lake > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    if let Some(hit) = sample.channels.nearest.as_ref() {
+        mask = mask.max(river_biome_hit_mask(hit, sample, params));
+    }
+    for hit in sample.channels.extra.iter() {
+        mask = mask.max(river_biome_hit_mask(hit, sample, params));
+    }
+    clamp01(mask)
+}
+
+fn river_biome_hit_mask(
+    hit: &crate::channel::ChannelHit,
+    sample: &HydrologySample,
+    params: &Params,
+) -> f64 {
+    if hit.reach_kind == ReachKind::Wadi {
+        return 0.0;
+    }
+    let Some(level) = hit.level_blocks else {
+        return 0.0;
+    };
+    let l = params.block.l_blocks;
+    let w_blocks = (hit.core_l * l).max(1.0);
+    let braided = hit.valley_class == crate::water_profile::ValleyClass::Braided;
+    let estuary = sample.estuary.clamp(0.0, 1.0);
+    let half = if braided {
+        1.25 * w_blocks
+    } else {
+        0.5 * w_blocks * (1.0 + estuary)
+    };
+    let d_abs = hit.distance_l * l;
+    // На устье у уровня моря (`level <= 63`) не раздуваем сухую полосу `river`
+    // поперёк песчаного `beach`: только внутри самого русла `d_abs <= half`.
+    if level <= crate::height::SEA_LEVEL {
+        return if d_abs <= half { 1.0 } else { 0.0 };
+    }
+    let edge = half + 2.0;
+    let fade = 6.0;
+    if d_abs <= edge {
+        1.0
+    } else {
+        1.0 - smoothstep(edge, edge + fade, d_abs)
+    }
+}
+
+/// ВВ1: та же маска с учётом фактической воды колонки: мокрое речное русло,
+/// сетевые пресные озёра (`Lake` / `InlandSea`) и точечные озёра (`point_body`)
+/// получают `1.0` независимо от ширины запроса и предела R1. На устье у моря
+/// (`level <= 63`) сухие отмели, острова дельты и открытый океан (`water_strength == 0`)
+/// маску не получают, чтобы не рисовать зелёную «зебру» по песку и морю.
+pub fn river_biome_mask_with_height(
+    sample: &HydrologySample,
+    height: &crate::height::HeightSample,
+    params: &Params,
+) -> f64 {
+    let mut mask: f64 = if sample.lakes.river_lake > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let hit_allowed = |hit: &crate::channel::ChannelHit| {
+        hit.level_blocks
+            .is_some_and(|level| level > crate::height::SEA_LEVEL || height.water_strength > 0.0)
+    };
+    if let Some(hit) = sample.channels.nearest.as_ref().filter(|h| hit_allowed(h)) {
+        mask = mask.max(river_biome_hit_mask(hit, sample, params));
+    }
+    for hit in sample.channels.extra.iter().filter(|h| hit_allowed(h)) {
+        mask = mask.max(river_biome_hit_mask(hit, sample, params));
+    }
+    if height.water_strength > 0.0
+        && matches!(
+            height.wet_kind,
+            SurfaceKind::River | SurfaceKind::Lake | SurfaceKind::InlandSea
+        )
+    {
+        mask = 1.0;
+    }
+    if height.point_body.is_some() {
+        mask = 1.0;
+    }
+    clamp01(mask)
 }
 
 /// Биом следует эффективной воде R1, а не сырому флагу высокого озера.
@@ -272,7 +386,65 @@ pub fn classify_surface_with_limit(
     params: &Params,
     own_kind: bool,
 ) -> ClassSample {
+    classify_surface_with_morpho(base, hydrology, climate, params, own_kind, None)
+}
+
+/// [`classify_surface_with_limit`] с весом влажной тропической морфозоны (индекс 5).
+/// ВО6 (§4.3): в `v1-dev-w` мангры ставятся на дельтах и эстуариях только в морфозоне 5.
+pub fn classify_surface_with_morpho(
+    base: ClassSample,
+    hydrology: &HydrologySample,
+    climate: &ClimateSample,
+    params: &Params,
+    own_kind: bool,
+    tropical_humid: Option<f64>,
+) -> ClassSample {
+    classify_surface_with_morpho_inner(
+        base,
+        hydrology,
+        climate,
+        params,
+        own_kind,
+        tropical_humid,
+        None,
+    )
+}
+
+/// ВВ1: [`classify_surface_with_morpho`] с узкой биомной маской реки вместо
+/// широкого `hydrology.river` в речных и галерейных ветках.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_surface_with_river_mask(
+    base: ClassSample,
+    hydrology: &HydrologySample,
+    climate: &ClimateSample,
+    params: &Params,
+    own_kind: bool,
+    tropical_humid: Option<f64>,
+    river_biome_mask: f64,
+) -> ClassSample {
+    classify_surface_with_morpho_inner(
+        base,
+        hydrology,
+        climate,
+        params,
+        own_kind,
+        tropical_humid,
+        Some(clamp01(river_biome_mask)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_surface_with_morpho_inner(
+    base: ClassSample,
+    hydrology: &HydrologySample,
+    climate: &ClimateSample,
+    params: &Params,
+    own_kind: bool,
+    tropical_humid: Option<f64>,
+    river_mask_override: Option<f64>,
+) -> ClassSample {
     let mut out = base;
+    let river_strength = river_mask_override.unwrap_or(hydrology.river);
     let kind = if own_kind {
         hydrology.kind
     } else if hydrology.r2_deferred > 0.0 {
@@ -281,13 +453,15 @@ pub fn classify_surface_with_limit(
         SurfaceKind::Land
     };
     let cell = match kind {
-        SurfaceKind::InlandSea => Some(ocean_cell(climate.temperature.sst_c, params)),
+        SurfaceKind::InlandSea if river_mask_override.is_none() => {
+            Some(ocean_cell(climate.temperature.sst_c, params))
+        }
         SurfaceKind::Land
         | SurfaceKind::River
         | SurfaceKind::DryBasin
         | SurfaceKind::DeferredWater
             if hydrology.gallery >= 0.5
-                && hydrology.gallery > hydrology.river
+                && hydrology.gallery > river_strength
                 && hydrology.swamp == 0.0
                 && base.cell.t > 0 =>
         {
@@ -320,9 +494,15 @@ pub fn classify_surface_with_limit(
         SurfaceKind::Land
         | SurfaceKind::River
         | SurfaceKind::Lake
+        | SurfaceKind::InlandSea
         | SurfaceKind::DryBasin
         | SurfaceKind::DeferredWater
-            if hydrology.river > 0.0 && hydrology.swamp == 0.0 =>
+            if hydrology.swamp == 0.0
+                && if river_mask_override.is_some() {
+                    river_strength >= 0.5
+                } else {
+                    kind != SurfaceKind::InlandSea && river_strength > 0.0
+                } =>
         {
             // К11 / Д-119: лёд на воде — только в холодном поясе (строка t0,
             // П0–П1). В `v1-dev` `t_min` воду больше не замораживает: в
@@ -345,6 +525,28 @@ pub fn classify_surface_with_limit(
                     biome: "river",
                 }
             })
+        }
+        // ВО6 (§4.3): тропическое устье (дельты и эстуарии) в морфозоне 5
+        // (tropical_humid) даёт мангры. Только `v1-dev-w`; остальные версии
+        // не читают estuary/delta в биоме.
+        SurfaceKind::River | SurfaceKind::Land | SurfaceKind::Swamp
+            if params.version.is_water_update()
+                && (hydrology.estuary > 0.0 || channels_delta(hydrology) > 0.0)
+                && tropical_humid.map_or_else(
+                    || climate.temperature.t_bio >= 22.0 && climate.precip.ratio < 1.0,
+                    |w| w >= 0.5,
+                ) =>
+        {
+            let (lo, hi) = allowed_rows(base.mean_belt);
+            if hi >= 3 {
+                Some(VanillaCell {
+                    t: base.cell.t.clamp(lo.max(3), hi),
+                    h: base.cell.h,
+                    biome: "mangrove_swamp",
+                })
+            } else {
+                None
+            }
         }
         SurfaceKind::Swamp | SurfaceKind::DeferredWater if hydrology.swamp > 0.0 => {
             // К2 / Д-104: болото в ванили выбирается эрозией и температурой
@@ -391,7 +593,7 @@ pub fn classify_surface_with_limit(
     };
     if let Some(cell) = cell {
         out.cell = cell;
-        out.is_ocean = kind == SurfaceKind::InlandSea;
+        out.is_ocean = kind == SurfaceKind::InlandSea && river_mask_override.is_none();
         if out.is_ocean {
             out.zone = crate::classify::LifeZone {
                 belt: cell.t,
@@ -549,26 +751,69 @@ pub fn apply_fields(
 /// R1 вид поверхности не чужой (высокое озеро — `DeferredWater`) и в C/E
 /// идёт только то, что попало бы в поле под этим пределом.
 pub fn apply_fields_with_limit(
-    mut base: VanillaSample,
+    base: VanillaSample,
     local_river: f64,
     hydrology: &HydrologySample,
     params: &Params,
     own_kind: bool,
 ) -> VanillaSample {
+    apply_fields_inner(base, local_river, hydrology, params, own_kind, None)
+}
+
+/// ВВ1: [`apply_fields`] с узкой биомной маской реки для `v1-dev-w`: `base.w`
+/// гасится маской (плюс локальная рифтовая река), а не широким `hydrology.river`.
+pub fn apply_fields_with_river_mask(
+    base: VanillaSample,
+    local_river: f64,
+    hydrology: &HydrologySample,
+    params: &Params,
+    river_biome_mask: f64,
+) -> VanillaSample {
+    apply_fields_inner(
+        base,
+        local_river,
+        hydrology,
+        params,
+        true,
+        Some(clamp01(river_biome_mask)),
+    )
+}
+
+fn apply_fields_inner(
+    mut base: VanillaSample,
+    local_river: f64,
+    hydrology: &HydrologySample,
+    params: &Params,
+    own_kind: bool,
+    river_mask_override: Option<f64>,
+) -> VanillaSample {
     let h = &params.hydrology;
-    base.w *= 1.0 - clamp01(hydrology.river.max(local_river));
+    let river = match river_mask_override {
+        Some(mask) => mask.max(local_river),
+        None => hydrology.river.max(local_river),
+    };
+    base.w *= 1.0 - clamp01(river);
     base.e = lerp(base.e, h.floodplain_e, hydrology.floodplain);
     base.e = lerp(base.e, h.dry_basin_e, hydrology.dry_basin);
     if own_kind {
         base.e = lerp(base.e, h.swamp_e, hydrology.swamp);
     }
-    if own_kind && hydrology.kind == SurfaceKind::InlandSea {
+    // В `v1-dev-w` в ванильной таблице `OverworldBiomeBuilder::valleys` при
+    // `C >= MID` и горной эрозии `E[0..1]` (`E < -0.375`) даже при `W = 0`
+    // выбирается горный/сухопутный биом вместо `river`/`frozen_river`.
+    // На реальной пресной воде (`mask >= 0.5`) переводим эрозию в `E[3]`,
+    // чтобы высокогорные реки и озёра получали водный биом (рельеф S0 от
+    // `vanilla.e` не зависит).
+    if river_mask_override.is_some_and(|m| m >= 0.5) && base.e < -0.15 {
+        base.e = -0.15;
+    }
+    if own_kind && river_mask_override.is_none() && hydrology.kind == SurfaceKind::InlandSea {
         // Глубина большого озера идёт через морской сплайн C, не через W.
         let depth_c = continentalness(-hydrology.lakes.sea_depth_km.max(0.0), 0.0, params);
         let target = clamp(depth_c, -1.0, h.inland_sea_c);
         base.c = lerp(base.c, target.min(base.c), hydrology.lakes.inland_sea);
     }
-    if own_kind && base.c > h.estuary_c {
+    if own_kind && river_mask_override.is_none() && base.c > h.estuary_c {
         base.c = lerp(base.c, h.estuary_c, hydrology.estuary);
     }
     // Б7 не меняет C/E/W: только влажность и жаркая полоса температуры.
@@ -585,7 +830,7 @@ pub fn apply_fields_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::ChannelHit;
+    use crate::channel::{ChannelHit, ReachKind};
     use crate::classify::classify_inputs;
     use crate::climate::{PoleSample, PrecipSample, SurfaceSample, TemperatureSample};
     use crate::lake::LakeHit;
@@ -723,6 +968,9 @@ mod tests {
             flow_class: crate::water_profile::FlowClass::Calm,
             plunge_depth: 0.,
             gp: 0.0,
+            alluvial_fan: false,
+            reach_kind: ReachKind::Channel,
+            near_step: false,
         };
         let q = ChannelQuery {
             core: 1.0,
@@ -833,6 +1081,9 @@ mod tests {
             flow_class: crate::water_profile::FlowClass::Calm,
             plunge_depth: 0.,
             gp: 0.0,
+            alluvial_fan: false,
+            reach_kind: ReachKind::Channel,
+            near_step: false,
         };
         let q = ChannelQuery {
             core: 1.0,
@@ -894,6 +1145,166 @@ mod tests {
         let edge = resolve(edge, LakeQuery::default(), &c, &p);
         assert_eq!(classify_surface(dry, &edge, &c, &p).cell.biome, "desert");
         assert!(apply_fields(numbers, 0.0, &edge, &p).h > numbers.h);
+    }
+
+    fn river_hit(
+        core_l: f64,
+        distance_l: f64,
+        level_blocks: Option<f64>,
+        valley_class: crate::water_profile::ValleyClass,
+        reach_kind: ReachKind,
+    ) -> ChannelHit {
+        ChannelHit {
+            plate_id: 1,
+            segment: 0,
+            reach: 0,
+            mirror_y: 70.0,
+            distance_l,
+            discharge_mm_l2: 100.0,
+            core_l,
+            valley_l: 0.1,
+            depth_blocks: 2.0,
+            core_strength: 1.0,
+            valley_strength: 1.0,
+            delta_strength: 0.0,
+            end: ReachEnd::Confluence,
+            mouth_distance_l: 1.0,
+            level_blocks,
+            along: 0.0,
+            side: 1.0,
+            bend: 0.0,
+            valley_class,
+            flow_class: crate::water_profile::FlowClass::Calm,
+            plunge_depth: 0.0,
+            gp: 0.0,
+            alluvial_fan: false,
+            reach_kind,
+            near_step: false,
+        }
+    }
+
+    #[test]
+    fn vv1_river_biome_mask_is_narrow_and_requires_water_levels() {
+        let p = Params::defaults(GenVersion::V1DevW, Mode::Gameplay);
+        let l = p.block.l_blocks;
+        let core = 4.0 / l;
+        let plain = crate::water_profile::ValleyClass::Plain;
+        let q = |distance_blocks: f64, level, kind, valley_class| ChannelQuery {
+            core: 1.0,
+            valley: 1.0,
+            nearest: Some(river_hit(
+                core,
+                distance_blocks / l,
+                level,
+                valley_class,
+                kind,
+            )),
+            networks_considered: 1,
+            ..ChannelQuery::default()
+        };
+        let sample = |channels| HydrologySample {
+            channels,
+            ..HydrologySample::default()
+        };
+        // w=4: half=2, край +2 = 4 блока, затухание до 10 блоков.
+        assert_eq!(
+            river_biome_mask(&sample(q(4.0, Some(70.0), ReachKind::Channel, plain)), &p),
+            1.0
+        );
+        let part = river_biome_mask(&sample(q(7.0, Some(70.0), ReachKind::Channel, plain)), &p);
+        assert!((part - 0.5).abs() < 1e-12, "середина затухания: {part}");
+        assert_eq!(
+            river_biome_mask(&sample(q(10.0, Some(70.0), ReachKind::Channel, plain)), &p),
+            0.0
+        );
+        assert_eq!(
+            river_biome_mask(&sample(q(12.0, Some(70.0), ReachKind::Channel, plain)), &p),
+            0.0
+        );
+        // Вади и русло без уровней R2 маску не получают.
+        assert_eq!(
+            river_biome_mask(&sample(q(0.0, Some(70.0), ReachKind::Wadi, plain)), &p),
+            0.0
+        );
+        assert_eq!(
+            river_biome_mask(&sample(q(0.0, None, ReachKind::Channel, plain)), &p),
+            0.0
+        );
+        // Разветвлённое русло шире: half=5, край +2 = 7 блоков.
+        let braided = crate::water_profile::ValleyClass::Braided;
+        assert_eq!(
+            river_biome_mask(&sample(q(7.0, Some(70.0), ReachKind::Channel, braided)), &p),
+            1.0
+        );
+        // Эстуарий и низкое речное озеро входят в маску.
+        let mut estuary = HydrologySample {
+            channels: q(6.0, Some(70.0), ReachKind::Channel, plain),
+            estuary: 1.0,
+            ..HydrologySample::default()
+        };
+        assert_eq!(river_biome_mask(&estuary, &p), 1.0);
+        estuary.channels = ChannelQuery::default();
+        estuary.estuary = 0.0;
+        estuary.lakes.river_lake = 1.0;
+        assert_eq!(river_biome_mask(&estuary, &p), 1.0);
+    }
+
+    #[test]
+    fn vv1_narrow_mask_keeps_dry_valley_fields_and_biome() {
+        let p = Params::defaults(GenVersion::V1DevW, Mode::Gameplay);
+        let l = p.block.l_blocks;
+        // Точка в 12 блоках от узкой реки: широкий channels.core=1 остаётся.
+        let hit = river_hit(
+            4.0 / l,
+            12.0 / l,
+            Some(70.0),
+            crate::water_profile::ValleyClass::Plain,
+            ReachKind::Channel,
+        );
+        let q = ChannelQuery {
+            core: 1.0,
+            valley: 1.0,
+            nearest: Some(hit),
+            networks_considered: 1,
+            ..ChannelQuery::default()
+        };
+        let c = climate(2.0, 0.0, 0.2);
+        let h = resolve(q, LakeQuery::default(), &c, &p);
+        assert!(h.river > 0.9, "широкий гидрологический river сохранён");
+        assert_eq!(h.kind, SurfaceKind::Land, "сухая долина не River-вид");
+        let dry = base();
+        assert_eq!(apply_fields(dry, 0.0, &h, &p).w, 0.0);
+        let narrow = apply_fields_with_river_mask(dry, 0.0, &h, &p, 0.0);
+        assert_eq!(narrow.w, dry.w);
+        let wet = apply_fields_with_river_mask(dry, 0.0, &h, &p, 1.0);
+        assert_eq!(wet.w, 0.0);
+        // На биом сухой долины широкая река больше не влияет.
+        let input = classify_inputs(15.0, 0.8, 5.0, &p);
+        let old = classify_surface(input, &h, &c, &p);
+        assert_eq!(old.cell.biome, "river");
+        let narrow_class = classify_surface_with_river_mask(input, &h, &c, &p, true, None, 0.0);
+        assert_ne!(narrow_class.cell.biome, "river");
+        assert_ne!(narrow_class.cell.biome, "frozen_river");
+        let wet_class = classify_surface_with_river_mask(input, &h, &c, &p, true, None, 1.0);
+        assert_eq!(wet_class.cell.biome, "river");
+        // height.water_strength/wet_kind (River/Lake/InlandSea) и point_body дают 1,
+        // а SaltLake и суша — 0.
+        let mut height = crate::height::HeightSample {
+            water_strength: 1.0,
+            wet_kind: SurfaceKind::River,
+            ..crate::height::HeightSample::default()
+        };
+        let empty = HydrologySample::default();
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
+        height.wet_kind = SurfaceKind::Lake;
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
+        height.wet_kind = SurfaceKind::InlandSea;
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
+        height.wet_kind = SurfaceKind::SaltLake;
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 0.0);
+        height.water_strength = 0.0;
+        height.point_body = Some(crate::water_profile::WaterBody::Tarn);
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
     }
 
     #[test]
