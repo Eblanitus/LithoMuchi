@@ -326,8 +326,58 @@ fn boundary_contrib(
             * gauss(sigma_l - c.d_island_l, c.w_island_l)
             * (c.island_noise_base + c.island_noise_amp * island_noise);
     let u4 = c.h_ridge_km * gauss(d_l, c.w_ridge_l) - c.h_axial_km * gauss(d_l, c.w_axial_l);
-    let u5 = -c.h_rift_km * (1.0 + bt.div) * gauss(d_l, c.w_rift_l)
-        + c.h_shoulder_km * gauss(d_l - c.rift_shoulder_offset * c.w_rift_l, c.w_rift_l);
+    let (u5, u5_shoulder) = if params.version.is_water_update() && k[4] > 0.0 {
+        // «Красное море» (вариант 3): в `v1-dev-w` рифт сегментирован вдоль
+        // границы (отдельные заливы/озёра с сухими перемычками `e_km > 0`),
+        // ширина растёт с глубиной сегмента, берега изрезаны шумом, а внутри
+        // самых глубоких заливов могут подниматься редкие островки. Всё зависит
+        // только от `sample.q`, `d_l`, `bt.div` и `detail_seed` (симметрично A↔B).
+        let seg_noise = fbm2(
+            splitmix64(detail_seed ^ 0x7269_6674_5345_4731),
+            sample.q.x,
+            sample.q.z,
+            9.0,
+            2,
+            0.5,
+        );
+        let seg = smoothstep(0.12, 0.84, 0.5 + 0.5 * seg_noise);
+        let edge_noise = fbm2(
+            splitmix64(detail_seed ^ 0x51a7_c0de_1234_5678),
+            sample.q.x,
+            sample.q.z,
+            2.4,
+            2,
+            0.5,
+        );
+        let div_t = bt.div.clamp(0.0, 1.0);
+        let depth_factor = seg * (0.45 + 0.55 * div_t);
+        let w_rift_eff =
+            ((0.40 + 0.95 * depth_factor) * (1.0 + 0.18 * edge_noise)).clamp(0.32, 1.60);
+        let trough = -c.h_rift_km * (1.0 + bt.div) * (0.06 + 1.02 * seg) * gauss(d_l, w_rift_eff);
+        let isl_noise = fbm2(
+            splitmix64(detail_seed ^ 0x151a_1d01_cafe_babe),
+            sample.q.x,
+            sample.q.z,
+            0.85,
+            2,
+            0.5,
+        );
+        let isl = 0.72
+            * smoothstep(0.38, 0.82, isl_noise)
+            * smoothstep(0.58, 0.92, seg)
+            * gauss(d_l, 0.65 * w_rift_eff);
+        let sh_w = w_rift_eff.clamp(0.55, 1.15);
+        let sh_amp = c.h_shoulder_km * (0.35 + 0.65 * seg);
+        let shoulder = sh_amp * gauss(d_l - c.rift_shoulder_offset * w_rift_eff, sh_w);
+        (trough + isl + shoulder, shoulder)
+    } else {
+        let shoulder =
+            c.h_shoulder_km * gauss(d_l - c.rift_shoulder_offset * c.w_rift_l, c.w_rift_l);
+        (
+            -c.h_rift_km * (1.0 + bt.div) * gauss(d_l, c.w_rift_l) + shoulder,
+            shoulder,
+        )
+    };
     let u6 = 0.5 * c.h_ridge_km * gauss(sigma_l + c.u6_offset_l, c.w_ridge_l)
         - c.u6_drop_km * gauss(sigma_l, c.u6_width_l);
     let u7 = c.u7_amplitude_km * gauss(d_l, c.u7_width_l) * transform_noise;
@@ -345,7 +395,7 @@ fn boundary_contrib(
             * gauss(sigma_l - c.d_island_l, c.w_island_l)
             * (c.island_noise_base + c.island_noise_amp * island_noise)
         + k[3] * c.h_ridge_km * gauss(d_l, c.w_ridge_l)
-        + k[4] * c.h_shoulder_km * gauss(d_l - c.rift_shoulder_offset * c.w_rift_l, c.w_rift_l)
+        + k[4] * u5_shoulder
         + k[5] * 0.5 * c.h_ridge_km * gauss(sigma_l + c.u6_offset_l, c.w_ridge_l);
 
     let mut u_out = weight * u;

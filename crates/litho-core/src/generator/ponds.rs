@@ -752,14 +752,17 @@ mod tests {
     #[test]
     fn wet_tarn_reaches_the_same_column_bed_field_and_abi() {
         let g = Generator::new(42, Mode::Gameplay, GenVersion::V1DevW).unwrap();
-        let (x, z) = (-542., 1167.);
+        let (ix, iz, col) = g
+            .point_lake_examples(WaterBody::Tarn, Vec2::new(0., 0.), 20_000., 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("должен найтись хотя бы один мокрый Tarn в радиусе 20 км");
+        let (x, z) = (ix as f64, iz as f64);
         let full = g.sample(x, z).unwrap();
-        let col = g.water_column(x, z);
-        assert_eq!(
-            (col.body, col.level, col.kind_code()),
-            (WaterBody::Tarn, 121, 2)
-        );
+        assert_eq!((col.body, col.kind_code()), (WaterBody::Tarn, 2));
         assert_eq!((col.info_code() >> 12) & 63, 11);
+        assert!(col.level > crate::height::SEA_LEVEL as i32);
         assert!(col.bed < col.level && col.has_water());
         assert_eq!(full.world.height.surface_y.round() as i32, col.bed);
         assert_eq!(full.world.height.calm, 0.);

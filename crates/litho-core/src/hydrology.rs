@@ -336,27 +336,27 @@ pub fn river_biome_mask_with_height(
     height: &crate::height::HeightSample,
     params: &Params,
 ) -> f64 {
+    // Сухая колонка (включая сухие края озёр, берега рек и сухой `point_body`)
+    // не должна получать водный биом `river`/`frozen_river`.
+    let is_wet = height.water_strength > 0.0 && height.surface_y < height.water_y;
+    if !is_wet {
+        return 0.0;
+    }
     let mut mask: f64 = if sample.lakes.river_lake > 0.0 {
         1.0
     } else {
         0.0
     };
-    let hit_allowed = |hit: &crate::channel::ChannelHit| {
-        hit.level_blocks
-            .is_some_and(|level| level > crate::height::SEA_LEVEL || height.water_strength > 0.0)
-    };
-    if let Some(hit) = sample.channels.nearest.as_ref().filter(|h| hit_allowed(h)) {
+    if let Some(hit) = sample.channels.nearest.as_ref() {
         mask = mask.max(river_biome_hit_mask(hit, sample, params));
     }
-    for hit in sample.channels.extra.iter().filter(|h| hit_allowed(h)) {
+    for hit in sample.channels.extra.iter() {
         mask = mask.max(river_biome_hit_mask(hit, sample, params));
     }
-    if height.water_strength > 0.0
-        && matches!(
-            height.wet_kind,
-            SurfaceKind::River | SurfaceKind::Lake | SurfaceKind::InlandSea
-        )
-    {
+    if matches!(
+        height.wet_kind,
+        SurfaceKind::River | SurfaceKind::Lake | SurfaceKind::InlandSea
+    ) {
         mask = 1.0;
     }
     if height.point_body.is_some() {
@@ -789,7 +789,7 @@ fn apply_fields_inner(
 ) -> VanillaSample {
     let h = &params.hydrology;
     let river = match river_mask_override {
-        Some(mask) => mask.max(local_river),
+        Some(mask) => mask,
         None => hydrology.river.max(local_river),
     };
     base.w *= 1.0 - clamp01(river);
@@ -1287,9 +1287,12 @@ mod tests {
         assert_ne!(narrow_class.cell.biome, "frozen_river");
         let wet_class = classify_surface_with_river_mask(input, &h, &c, &p, true, None, 1.0);
         assert_eq!(wet_class.cell.biome, "river");
-        // height.water_strength/wet_kind (River/Lake/InlandSea) и point_body дают 1,
-        // а SaltLake и суша — 0.
+        // height.water_strength/wet_kind (River/Lake/InlandSea) и point_body дают 1
+        // только на реально мокрой колонке (`surface_y < water_y`); сухая колонка,
+        // включая сухой край озера (`river_lake = 1.0`) и сухой `point_body`, — 0.
         let mut height = crate::height::HeightSample {
+            surface_y: 60.0,
+            water_y: 64.0,
             water_strength: 1.0,
             wet_kind: SurfaceKind::River,
             ..crate::height::HeightSample::default()
@@ -1302,9 +1305,15 @@ mod tests {
         assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
         height.wet_kind = SurfaceKind::SaltLake;
         assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 0.0);
-        height.water_strength = 0.0;
         height.point_body = Some(crate::water_profile::WaterBody::Tarn);
         assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 1.0);
+        height.water_strength = 0.0;
+        assert_eq!(river_biome_mask_with_height(&empty, &height, &p), 0.0);
+        let mut dry_lake = HydrologySample::default();
+        dry_lake.lakes.river_lake = 1.0;
+        height.wet_kind = SurfaceKind::Lake;
+        height.point_body = None;
+        assert_eq!(river_biome_mask_with_height(&dry_lake, &height, &p), 0.0);
     }
 
     #[test]

@@ -136,13 +136,36 @@ pub fn sample_micro(
         let high = smoothstep(h.micro_low_y, h.micro_high_y, land_y);
         land_y += gate * amp * lerp(up, noise, high);
     }
-    let ocean_y = piecewise(&h.ocean_c, &h.ocean_y, c);
+    let water_update = params.version.is_water_update();
+    let ocean_y = if water_update {
+        // ВО2 (Блок 1): кромка океана как в ванили — `offset` у берега
+        // Y=48..50, чтобы дно было уверенно под водой даже с живым 3D-шумом.
+        const W_OCEAN_Y: [f64; 7] = [34.0, 39.0, 42.5, 45.0, 46.5, 47.5, 48.0];
+        piecewise(&h.ocean_c, &W_OCEAN_Y, c)
+    } else {
+        piecewise(&h.ocean_c, &h.ocean_y, c)
+    };
     let threshold = params.climate.ocean_c_threshold;
-    let coast_c = smoothstep(threshold - h.coast_width_c, threshold + h.coast_width_c, c);
+    // К4/ВО2 (Блок 1): под водным обновлением окно берега начинается ровно
+    // на изолинии, поэтому `coast_c == 0` при любом `c <= threshold` без
+    // жёсткого `if`, и C¹-непрерывно растёт вглубь суши.
+    let coast_c = if water_update {
+        smoothstep(threshold, threshold + 2.0 * h.coast_width_c, c)
+    } else {
+        smoothstep(threshold - h.coast_width_c, threshold + h.coast_width_c, c)
+    };
     // К4: суша спускается к воде на `shore_width_blocks` от берега по
     // расстоянию, а не только по окну C — окно сжимается на крутом шельфе.
     // Горный берег (низкая эрозия) обрыв сохраняет, как каменный в ванили.
-    let ramp = if e < h.shore_cliff_e || h.shore_width_blocks <= 0.0 {
+    // ВО2 (Блок 1): булев порог `e = shore_cliff_e` заменён плавным
+    // переходом к утёсу — иначе на нём росли отдельно стоящие стены-шпили.
+    let ramp = if h.shore_width_blocks <= 0.0 {
+        1.0
+    } else if water_update {
+        let base_ramp = smoothstep(0.0, h.shore_width_blocks, shore_dist);
+        let cliff = 1.0 - smoothstep(h.shore_cliff_e - 0.20, h.shore_cliff_e + 0.15, e);
+        lerp(base_ramp, 1.0, cliff)
+    } else if e < h.shore_cliff_e {
         1.0
     } else {
         smoothstep(0.0, h.shore_width_blocks, shore_dist)
@@ -160,16 +183,31 @@ pub fn sample_micro(
     };
     y += h.e_gain_blocks_per_km * excess_km;
     let y = clamp(y, h.min_y, h.max_y);
+    // ВО2 (Блок 1): 3D-шум живёт **везде** — на пляжах, утёсах и в океане.
+    // Подводность в океане гарантирует `sloped_cheese`: при `coast = 0`
+    // `factor = 14`, `jaggedness = 0`, `calm = 1` и `surface_y <= 48`:
+    // depth = (48 − 63)/128 = −0.1171875, 4·(−0.1171875·14) + 1.5 = −0.14 < 0.
     // Шкала ванили: factor ~0,6…6,3 (равнины ~5–6, горы ~1), jaggedness 0…1
     // (0 вне холодных пиков). На первый тест пак их не переопределяет —
     // ваниль посчитает сама из C/E/PV; таблица здесь для будущего возврата.
-    let factor = clamp(by_erosion(e, &h.factor, &h.e_knots), 0.5, 6.5);
-    let jaggedness = clamp(
+    let land_factor = clamp(by_erosion(e, &h.factor, &h.e_knots), 0.5, 6.5);
+    let factor = if water_update {
+        // Как в ванили: у воды (глубже) шум крупнее, к суше сходит к таблице.
+        lerp(14.0, land_factor, coast)
+    } else {
+        land_factor
+    };
+    let land_jagged = clamp(
         by_erosion(e, &h.jaggedness, &h.e_knots) + h.cold_jagged_gain * cold
             - h.warm_jagged_drop * warm,
         0.0,
         1.0,
     );
+    let jaggedness = if water_update {
+        land_jagged * smoothstep(0.25, 0.65, coast)
+    } else {
+        land_jagged
+    };
     HeightSample {
         offset: (y - SURFACE_BASE) / OFFSET_SCALE,
         factor,
@@ -623,7 +661,10 @@ pub fn with_water_w_at(
             };
             let be = hb + 2.0 + hit.bar_width(l);
             let d = hit.distance_l * l;
-            if d <= be + 12.0 {
+            // ВО2 (Блок 2): защита только у ближней кромки берега (`be + 3`),
+            // спад 1.5 блока на блок. Раньше радиус `be + 12` вырезал вокруг
+            // 16-блочной подушки соседнюю долину и оставлял 7-блочный обрыв.
+            if d <= be + 3.0 {
                 let steep_flow = matches!(
                     hit.flow_class,
                     FlowClass::Rapid | FlowClass::Cascade | FlowClass::FallTop
@@ -638,7 +679,7 @@ pub fn with_water_w_at(
                 } else {
                     lvl - 1.0
                 };
-                let floor = bank_h - (d - be).max(0.0) * 0.5;
+                let floor = bank_h - (d - be).max(0.0) * 1.5;
                 protect_floor = protect_floor.max(floor);
             }
         }
@@ -648,6 +689,11 @@ pub fn with_water_w_at(
     let mut best_from_wadi = false;
     let mut best_edge = None;
     let mut d_floor_min = f64::INFINITY;
+    // ВО2 (Блок 2): расстояние от **края мокрого русла** (`d_abs - half`),
+    // а не от края всей поймы `d_floor_min`. По нему считается маска `calm`:
+    // шум гаснет только в самом русле и у уреза воды, а склоны долин
+    // остаются живыми (раньше подушка на 16 блоков давала лесенки).
+    let mut d_wet_min = f64::INFINITY;
     for hit in candidates {
         // ВО8: Вади (сухое русло) — нет воды (level = NONE), плоское песчаное дно
         // 4–10 бл., склон ~1:3, не поднимает рельеф выше S0.
@@ -698,6 +744,9 @@ pub fn with_water_w_at(
         };
         let d_abs = hit.distance_l * l;
         let half = half_base;
+        if d_abs - half < d_wet_min {
+            d_wet_min = d_abs - half;
+        }
         let bend = hit.bank_bend();
         let bank_edge = half + 2.0 + hit.bar_width(l);
         let fp = w.floodplain_w[hit.valley_class.table_index()] * w_blocks * (1. + bend.min(0.));
@@ -725,6 +774,15 @@ pub fn with_water_w_at(
             level
         } else {
             level - 1.0
+        };
+        // Подъём склона над краем поймы: держим один и тот же старт у поймы
+        // и у склона, чтобы на `dp == fp` не было ступеньки.
+        let bank_base = if steep_flow {
+            2.0
+        } else if guard_step {
+            1.0
+        } else {
+            0.0
         };
         let mut base_key = None;
         let candidate = if d_abs <= half {
@@ -819,27 +877,18 @@ pub fn with_water_w_at(
             // падает на 1–2 блока за шаг по диагонали.
             bank_level
         } else if dp <= fp {
-            // Пойма: плавный подъём от `level - 1` до `level` на спокойных
-            // участках, и `bank_level` на ступеньках/порогах/каскадах.
-            if guard_step {
-                bank_level
+            // ВО2 (Блок 2): `bank_level` держится только на узкой кромке
+            // `d_abs <= bank_edge`; по пойме значение плавно сходит к
+            // `level + bank_base` — тому же, с которого стартует склон при
+            // `dp > fp`, — без плоской полки и без ступеньки на краю поймы.
+            let t = if fp > 0.0 {
+                (dp / fp).clamp(0.0, 1.0)
             } else {
-                let t = if fp > 0.0 {
-                    (dp / fp).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                (level - 1.0) + smoothstep(0.0, 1.0, t)
-            }
+                1.0
+            };
+            lerp(bank_level, level + bank_base, smoothstep(0.0, 1.0, t))
         } else {
             let x = d_floor; // d' − fp ≥ 0
-            let bank_base = if steep_flow {
-                2.0
-            } else if guard_step {
-                1.0
-            } else {
-                0.0
-            };
             match hit.valley_class {
                 crate::water_profile::ValleyClass::Canyon => {
                     // Ступени каньона: +1 + H_step · ceil(x / L_step).
@@ -888,16 +937,48 @@ pub fn with_water_w_at(
         // Кандидат участвует в min() безусловно: сравнение с S0 — ниже.
         // Котёл водопада за пределами русла (`d_abs > half`) может вырезать чашу
         // только в суше не ниже зеркала (`land_y >= level`), не зависая в воздухе
-        // над более низким склоном.
-        let pool = hit.plunge_depth >= 0.5 && (d_abs <= half || land_y >= level);
+        // над более низким склоном. Глубина и край модулируются мягким шумом
+        // и плавно затухают к краю, чтобы не образовывался ровный круглый «кратер».
+        let pool_raw = hit.plunge_depth >= 0.5 && (d_abs <= half || land_y >= level);
+        let pool_depth = if pool_raw {
+            let max_d = hit.plunge_depth.max(1.0);
+            let edge_noise = if let Some((seed, x, z)) = sample_pos {
+                let n = crate::noise::fbm2_unit(
+                    crate::seed::subseed(seed, "water.plunge.edge"),
+                    x / 5.0,
+                    z / 5.0,
+                    1.0,
+                    2,
+                    0.5,
+                );
+                0.75 + 0.5 * n
+            } else {
+                1.0
+            };
+            let reach = (half + 2.5 * edge_noise).max(half + 0.5);
+            let fade = if d_abs <= half {
+                1.0
+            } else {
+                1.0 - crate::math::smoothstep(half, reach, d_abs)
+            };
+            let d = if d_abs <= half {
+                (max_d * (0.8 + 0.25 * edge_noise)).max(max_d.min(2.0))
+            } else {
+                max_d * (0.8 + 0.25 * edge_noise) * fade
+            };
+            if d >= 0.5 { d } else { 0.0 }
+        } else {
+            0.0
+        };
+        let pool = pool_depth >= 0.5;
         let candidate_key = base_key.unwrap_or(candidate);
         let candidate = if pool {
-            candidate.min(level - hit.plunge_depth.max(1.))
+            candidate.min(level - pool_depth)
         } else {
             candidate
         };
         let candidate_key = if pool {
-            candidate_key.min(level - hit.plunge_depth.max(1.))
+            candidate_key.min(level - pool_depth)
         } else {
             candidate_key
         };
@@ -916,9 +997,10 @@ pub fn with_water_w_at(
             best_edge = edge_info;
         }
     }
-    // ВО2-1 (§6.7): маска 3D-шума. Вода, берег, пойма и озеро плюс подушка
-    // гасят шум полностью; снаружи — smoothstep по расстоянию до дна долины
-    // (для озера — до контура за вычетом подушки). Числа из `params.water`.
+    // ВО2-1 (§6.7): маска 3D-шума. Вода, берег и урез озера гасят шум
+    // полностью; дальше `calm` плавно возвращается в 1.0 за `calm_blocks`
+    // от **края мокрого русла** (не от края всей поймы) — склоны долин
+    // остаются живыми и не дают лесенок.
     let lake_edge = water
         .lakes
         .water_hit
@@ -931,7 +1013,7 @@ pub fn with_water_w_at(
                 hit.distance_l * l - w.lake_calm_pad_blocks
             }
         });
-    let calm_d = d_floor_min.min(lake_edge.unwrap_or(f64::INFINITY));
+    let calm_d = d_wet_min.min(lake_edge.unwrap_or(f64::INFINITY));
     let calm = if calm_d <= 0.0 || water.water > 0.0 {
         0.0
     } else if calm_d.is_finite() {
@@ -940,8 +1022,11 @@ pub fn with_water_w_at(
         1.0
     };
     // Итоговая поверхность: S0 с гаснущими у воды микробуграми, не выше неё.
-    let gate = if calm_d.is_finite() {
-        smoothstep(gate_lo, gate_hi, calm_d)
+    // `gate` — по краю всей поймы (`d_floor_min`): микробугры не рвут дно
+    // и берег даже там, где `calm` уже вернулся к 1.0.
+    let gate_d = d_floor_min.min(lake_edge.unwrap_or(f64::INFINITY));
+    let gate = if gate_d.is_finite() {
+        smoothstep(gate_lo, gate_hi, gate_d)
     } else {
         1.0
     };
@@ -987,7 +1072,7 @@ pub fn with_water_w_at(
     let mut river_flow = Default::default();
     if let Some((v_y, mirror, strength, flow)) = best {
         // На естественном океанском дне речной вырез/подъём не применяем,
-        // но calm по коридору (d_floor_min) уже посчитан выше.
+        // но calm по краю мокрого русла (d_wet_min) уже посчитан выше.
         if !natural_ocean {
             surface = surface.min(v_y);
             // A naturally deep channel is wet too: no fill or excavation is needed.
@@ -1014,7 +1099,7 @@ pub fn with_water_w_at(
         } else {
             crate::hydrology::SurfaceKind::Land
         },
-        calm: clamp01(calm),
+        calm: clamp01(calm.min(s0_macro.calm)),
         ..s0_macro
     };
     height.offset = (surface - SURFACE_BASE) / OFFSET_SCALE;
@@ -1386,12 +1471,41 @@ mod tests {
     }
 
     #[test]
-    fn w_calm_is_zero_in_valley_and_ramps_outside() {
+    fn w_calm_hugs_the_wet_channel_and_ramps_out() {
         let p = params_w(Mode::Gameplay);
         let dry = with_water_w(s0(90.0), 0.0, &HydrologySample::default(), &p);
         assert_eq!(dry.calm, 1.0, "вне воды 3D-шум ванили не трогаем");
         let mut hydro = HydrologySample::default();
-        // w=8, fp=24: d=7 → d' = 7 − (4+2) = 1 → d_floor < 0 (пойма).
+        // ВО2 (Блок 2): маска `calm` считается от края мокрого русла
+        // (`d_abs − half`), а не от края всей поймы. w=8 → half=4.
+        // В русле и у самого уреза (d − half ≤ 1.5) шум погашен...
+        hydro.channels.nearest = Some(w_hit(
+            8.0,
+            4.0,
+            70.0,
+            crate::water_profile::ValleyClass::Plain,
+            0.0,
+        ));
+        assert_eq!(
+            with_water_w(s0(90.0), 0.0, &hydro, &p).calm,
+            0.0,
+            "край русла гасит шум полностью"
+        );
+        // ...на расстоянии 6 блоков от воды он снова полный: склон долины
+        // живой и не даёт гладких лесенок.
+        hydro.channels.nearest = Some(w_hit(
+            8.0,
+            4.0 + 6.0,
+            70.0,
+            crate::water_profile::ValleyClass::Plain,
+            0.0,
+        ));
+        assert_eq!(
+            with_water_w(s0(90.0), 0.0, &hydro, &p).calm,
+            1.0,
+            "за 6 блоками от края русла шум полный"
+        );
+        // Пойма шириной 24 блока шум уже не глушит (calm_d = d − half).
         hydro.channels.nearest = Some(w_hit(
             8.0,
             7.0,
@@ -1400,17 +1514,11 @@ mod tests {
             0.0,
         ));
         let valley = with_water_w(s0(90.0), 0.0, &hydro, &p);
-        assert_eq!(valley.calm, 0.0, "пойма и берег гасят шум полностью");
-        // d=4+2+24+16 → d_floor=16 → конец smoothstep(4,16).
-        hydro.channels.nearest = Some(w_hit(
-            8.0,
-            4.0 + 2.0 + 24.0 + 16.0,
-            70.0,
-            crate::water_profile::ValleyClass::Plain,
-            0.0,
-        ));
-        let outer = with_water_w(s0(90.0), 0.0, &hydro, &p);
-        assert_eq!(outer.calm, 1.0, "за 16 блоками от дна долины шум полный");
+        assert!(
+            valley.calm > 0.0 && valley.calm < 1.0,
+            "пойма приглушает, но не глушает: {}",
+            valley.calm
+        );
     }
 
     #[test]

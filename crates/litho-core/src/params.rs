@@ -1671,8 +1671,24 @@ impl Params {
                 terrace_width_blocks: if game { 4.0 } else { 8.0 },
                 terrace_gorge_blocks: if game { 12.0 } else { 20.0 },
                 gate_blocks: if game { [4.0, 16.0] } else { [6.0, 32.0] },
-                calm_blocks: if game { [4.0, 16.0] } else { [8.0, 32.0] },
-                lake_calm_pad_blocks: if game { 8.0 } else { 12.0 },
+                // ВО2 (Блок 2): у водного обновления маска `calm` узкая —
+                // только русло и ~1.5–2 блока уреза воды. Раньше 16-блочная
+                // подушка гасила 3D-шум вверх по сухим склонам долин и
+                // оставляла гладкие лесенки.
+                calm_blocks: if version.is_water_update() {
+                    if game { [1.5, 6.0] } else { [2.0, 10.0] }
+                } else if game {
+                    [4.0, 16.0]
+                } else {
+                    [8.0, 32.0]
+                },
+                lake_calm_pad_blocks: if version.is_water_update() {
+                    if game { 2.0 } else { 4.0 }
+                } else if game {
+                    8.0
+                } else {
+                    12.0
+                },
                 route_tau_blocks_per_km: 2.0,
                 // §6.2: полярная и бореальная 1, умеренная, влажная
                 // тропическая и холодные горы 2, полусухая и тёплые горы 3,

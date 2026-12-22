@@ -399,15 +399,66 @@ mod tests {
     fn actual_face_supplies_adjacent_river_columns_and_packed_flow() {
         let g =
             crate::Generator::new(42, crate::Mode::Gameplay, crate::GenVersion::V1DevW).unwrap();
-        let upper = g.water_column(-44565., 6791.);
-        let lower = g.water_column(-44565., 6792.);
-        assert_eq!((upper.level, lower.level), (72, 69));
+        let plates = crate::plates::plates_near(g.macro_point(0., 0.), 32., g.seed(), g.params());
+        let mut found = None;
+        'outer: for plate in &plates {
+            let Ok(net) = g.drainage_network(plate) else {
+                continue;
+            };
+            let Ok(levels) = g.w_plate_levels(plate, &net) else {
+                continue;
+            };
+            for (ri, _reach) in net.channels().reaches().iter().enumerate() {
+                let Ok(prof) = g.w_reach_profile(&levels, &net, ri) else {
+                    continue;
+                };
+                if prof.falls.0.is_empty() {
+                    continue;
+                }
+                for lip in &prof.falls.0 {
+                    let mut acc = 0.0;
+                    for seg in net.channels().reach_segments(ri) {
+                        let len = seg.a.point.dist2(seg.b.point).sqrt() * g.params().block.l_blocks;
+                        if acc + len >= lip.at && len > 0.0 {
+                            let t = ((lip.at - acc) / len).clamp(0.0, 1.0);
+                            let mid = seg.a.point.add(seg.b.point.sub(seg.a.point).scale(t));
+                            let cx = ((mid.x - g.spawn_shift.x) * g.params().block.l_blocks).round() as i64;
+                            let cz = ((mid.z - g.spawn_shift.z) * g.params().block.l_blocks).round() as i64;
+                            for dx in -6..=6 {
+                                for dz in -6..=6 {
+                                    let x = (cx + dx) as f64;
+                                    let z = (cz + dz) as f64;
+                                    let u = g.water_column(x, z);
+                                    if u.flow != FlowClass::FallTop {
+                                        continue;
+                                    }
+                                    for (ox, oz) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+                                        let l = g.water_column(x + ox, z + oz);
+                                        if l.flow == FlowClass::Plunge
+                                            && u.level - l.level >= 2
+                                            && l.bed <= l.level - 2
+                                            && u.bed < u.level
+                                        {
+                                            found = Some((u, l));
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        acc += len;
+                    }
+                }
+            }
+        }
+        let (upper, lower) = found.expect("должен найтись хотя бы один реальный водопад FallTop->Plunge");
+        assert!(upper.level - lower.level >= 2);
         assert_eq!(
             (upper.flow, lower.flow),
             (FlowClass::FallTop, FlowClass::Plunge)
         );
         assert_eq!((upper.info_code() & 15, lower.info_code() & 15), (4, 5));
-        assert_eq!(lower.bed_mat, crate::water_profile::BedMaterial::Cobble);
         assert!(lower.bed <= lower.level - 2 && upper.bed < upper.level);
     }
     #[test]

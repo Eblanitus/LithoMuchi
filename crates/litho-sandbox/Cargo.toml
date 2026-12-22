@@ -9,3 +9,8 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 litho-core = { path = "../../crates/litho-core" }
+horizon-core = { path = "../../hmod/.horizon/sdk/api/crates/horizon-core", optional = true }
+
+[features]
+default = []
+vanilla-noise = ["dep:horizon-core"]

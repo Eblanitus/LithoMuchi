@@ -36,6 +36,10 @@ const SIDE: usize = 18;
 /// How many solid blocks above the mirror can be removed (§8.1).
 const CLEAR_ABOVE: i32 = 6;
 
+/// Максимальная высота стенки герметизации: стена имеет право подлатать
+/// только мелкий стык, т.е. `top - bottom + 1 <= MAX_SEAL_WALL_HEIGHT`.
+const MAX_SEAL_WALL_HEIGHT: i32 = 2;
+
 /// ВВ2: длина волны пятен `disk_sand`/`disk_gravel`/`disk_clay` в блоках.
 const PATCH_SCALE: f64 = 10.0;
 
@@ -64,6 +68,12 @@ const PODZOL_SURFACE: usize = 1;
 const MYCELIUM_SURFACE: usize = 2;
 const MOSS_SURFACE: usize = 5;
 const SNOW_SURFACE: usize = 6;
+
+const COARSE_DIRT_SURFACE: usize = 3;
+const ROOTED_DIRT_SURFACE: usize = 4;
+const MUD_SURFACE: usize = 9;
+const DIRT_SURFACE: usize = 11;
+const SAND_SURFACE: usize = 10;
 
 const SIDES: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
@@ -167,6 +177,7 @@ impl FeatureType for WaterFeature {
         let flags = mod_api::BlockUpdateFlags::NEIGHBORS | mod_api::BlockUpdateFlags::CLIENTS;
 
         let mut lowest_source = [None; SIDE * SIDE];
+        let mut placed_air_floor = [false; SIDE * SIDE];
         let mut placed = 0_usize;
 
         // Fill and fix the bed.
@@ -245,6 +256,7 @@ impl FeatureType for WaterFeature {
                     if !context.set_block(under, palette.stone, flags) {
                         return Ok(false);
                     }
+                    placed_air_floor[k] = true;
                 } else if old.block() != palette.bedrock {
                     let target = match bed_material(noise_seed, x, z, &column)
                         .and_then(|material| palette.material_state(material))
@@ -290,17 +302,28 @@ impl FeatureType for WaterFeature {
                     if is_open_ocean(context, &palette, nx, nz) {
                         continue;
                     }
+                    // Реальное положение сухого соседа: первый твёрдый блок
+                    // сверху вниз от `top` (до `min_y.max(lowest - 8)`).
+                    let solid_y = dry_neighbor_surface(context, nx, nz, top, lowest, min_y);
+                    // Под соседом обрыв глубже 8 блоков — чистый воздух:
+                    // на пустой колонне стенку не строим.
+                    let Some(s) = solid_y else {
+                        continue;
+                    };
+                    if solid_below_lowest(s, lowest) {
+                        continue;
+                    }
+                    // Не запечатываем сосед выше `solid_y + MAX_SEAL_WALL_HEIGHT`.
+                    let wall_top_cap = wall_top_cap_of(top, Some(s));
                     let (wall_top, wall_deep) = wall_materials(
                         context,
                         &palette,
                         &WallProbe {
-                            seed: noise_seed,
                             x: nx,
                             z: nz,
                             top,
                             shore,
                             special: is_special_bed(&column),
-                            rocky: is_rocky(&column),
                         },
                     );
                     // Сканируем сверху вниз до первого твёрдого блока, затем
@@ -322,6 +345,12 @@ impl FeatureType for WaterFeature {
                     if bottom > top {
                         continue;
                     }
+                    // Герметизация имеет право подлатать только мелкий
+                    // стык: выше `MAX_SEAL_WALL_HEIGHT` блоков в воздухе
+                    // стенку не строим (без акведуков на «ножках»).
+                    let Some(fill_top) = seal_fill_top_capped(bottom, top, wall_top_cap) else {
+                        continue;
+                    };
                     let solid_above = top < max_y
                         && context
                             .block([nx, top + 1, nz])
@@ -335,8 +364,8 @@ impl FeatureType for WaterFeature {
                     } else {
                         wall_deep
                     };
-                    for y in bottom..=top {
-                        let is_top = y == top && !solid_above;
+                    for y in bottom..=fill_top {
+                        let is_top = y == fill_top && !solid_above;
                         let unsupported_gravity =
                             y == bottom && air_below && palette.is_gravity(wall_top.block());
                         let block = if is_top && !unsupported_gravity {
@@ -346,6 +375,57 @@ impl FeatureType for WaterFeature {
                         };
                         if !context.set_block([nx, y, nz], block, flags) {
                             return Ok(false);
+                        }
+                    }
+                }
+                // Если колонна выехала за край склона (river над морем, а
+                // сухие соседи ниже), верхние стоячие источники заменяются
+                // на падающую воду: она падает строго вниз, без разлива
+                // вбок.
+                if column.kind == SurfaceKind::River && surface > SEA_LEVEL {
+                    let x = x0 - 1 + (k % SIDE) as i32;
+                    let z = z0 - 1 + (k / SIDE) as i32;
+                    let mut solids: Vec<Option<i32>> = Vec::new();
+                    for (dx, dz) in SIDES {
+                        let nk = side_index(k, dx, dz);
+                        if columns[nk].level != WaterColumn::NONE {
+                            continue;
+                        }
+                        let nx = x0 - 1 + (nk % SIDE) as i32;
+                        let nz = z0 - 1 + (nk / SIDE) as i32;
+                        if is_open_ocean(context, &palette, nx, nz) {
+                            continue;
+                        }
+                        // Под соседом обрыв без рельефа: считаем
+                        // поддержку `lowest - 1`, чтобы колонна над
+                        // обрывом полностью ушла в падающую воду.
+                        let solid = dry_neighbor_surface(context, nx, nz, top, lowest, min_y);
+                        solids.push(match solid {
+                            Some(s) => Some(s),
+                            None => Some(lowest - 1),
+                        });
+                    }
+                    if let Some(ct) = clamp_top_from_solids(&solids) {
+                        let start = falling_start(ct, lowest);
+                        for y in start..=top {
+                            let pos = [x, y, z];
+                            if let Some(old) = context.block(pos)
+                                && old == palette.water
+                                && !context.set_block(pos, palette.falling, flags)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        if start <= lowest && placed_air_floor[k] {
+                            // Вся колонна ушла в падающую воду: убираем
+                            // висящий каменный блок под водопадом.
+                            let pos = [x, lowest - 1, z];
+                            if let Some(old) = context.block(pos)
+                                && (old == palette.stone || context.is_air(old))
+                                && !context.set_block(pos, palette.falling, flags)
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -489,6 +569,104 @@ fn side_index(k: usize, dx: isize, dz: isize) -> usize {
     (k as isize + dz * SIDE as isize + dx) as usize
 }
 
+/// Максимальный верх стенки для стыка, начинающегося в `bottom`: стыки
+/// высотой больше `MAX_SEAL_WALL_HEIGHT` блоков герметизировать нельзя.
+fn seal_fill_top(bottom: i32, top: i32) -> Option<i32> {
+    if top - bottom + 1 > MAX_SEAL_WALL_HEIGHT {
+        None
+    } else {
+        Some(top)
+    }
+}
+
+/// Допустим верх стенки: `seal_fill_top` пускает только короткие
+/// стыки, а `wall_top_cap` не даёт стенке вырасти выше соседа.
+fn seal_fill_top_capped(bottom: i32, top: i32, wall_top_cap: i32) -> Option<i32> {
+    let top = seal_fill_top(bottom, top)?;
+    let top = top.min(wall_top_cap);
+    if top < bottom { None } else { Some(top) }
+}
+
+/// Реальное положение соседа ниже дна колонки: на соседе ничего не ставим.
+fn solid_below_lowest(s: i32, lowest: i32) -> bool {
+    s + MAX_SEAL_WALL_HEIGHT < lowest
+}
+
+/// Верхняя граница стенки для соседа: не выше `solid_y + MAX_SEAL_WALL_HEIGHT`,
+/// или `top`, когда рельеф соседа не найден.
+fn wall_top_cap_of(top: i32, solid_y: Option<i32>) -> i32 {
+    match solid_y {
+        Some(s) => (s + MAX_SEAL_WALL_HEIGHT).min(top),
+        None => top,
+    }
+}
+
+/// `clamp_top` из реальных поверхностей сухих соседей: минимум из
+/// `solid_y + MAX_SEAL_WALL_HEIGHT`.
+fn clamp_top_from_solids(solids: &[Option<i32>]) -> Option<i32> {
+    let mut min: Option<i32> = None;
+    for s in solids.iter().flatten() {
+        let supported = s.saturating_add(MAX_SEAL_WALL_HEIGHT);
+        min = Some(match min {
+            Some(c) => c.min(supported),
+            None => supported,
+        });
+    }
+    min
+}
+
+/// Начало диапазона блоков колонки, которые нужно превратить в падающую воду.
+fn falling_start(clamp_top: i32, lowest: i32) -> i32 {
+    (clamp_top + 1).max(lowest)
+}
+
+/// Первый нетвёрдый/твёрдый блок сверху вниз от `top` (до
+/// `min_y.max(lowest - 8)`), то есть реальная поверхность сухого соседа.
+fn dry_neighbor_surface(
+    context: &mut dyn FeatureContext,
+    x: i32,
+    z: i32,
+    top: i32,
+    lowest: i32,
+    min_y: i32,
+) -> Option<i32> {
+    let stop = min_y.max(lowest - 8);
+    let mut y = top;
+    while y >= stop {
+        if let Some(old) = context.block([x, y, z])
+            && !context.is_air(old)
+        {
+            return Some(y);
+        }
+        y -= 1;
+    }
+    None
+}
+
+/// Блок рядом с `(x, z)` для выбора материала стенки: поверхность по
+/// `OceanFloorWg`, иначе блок ниже `top`, когда OceanFloorWg ведёт в воздух.
+fn wall_reference(
+    context: &mut dyn FeatureContext,
+    x: i32,
+    z: i32,
+    top: i32,
+) -> Option<BlockState> {
+    let mut reference = context
+        .height(HeightmapType::OceanFloorWg, x, z)
+        .and_then(|height| context.block([x, height - 1, z]));
+    let needs_fallback = match reference {
+        Some(block) => context.is_air(block),
+        None => true,
+    };
+    if needs_fallback
+        && let Some(block) = context.block([x, top, z])
+        && !context.is_air(block)
+    {
+        reference = Some(block);
+    }
+    reference.or_else(|| context.block([x, top + 1, z]))
+}
+
 /// Natural open ocean: the floor heightmap is below the sea and the vanilla
 /// water block is already present at sea level.
 fn is_open_ocean(context: &mut dyn FeatureContext, palette: &Palette, x: i32, z: i32) -> bool {
@@ -500,8 +678,9 @@ fn is_open_ocean(context: &mut dyn FeatureContext, palette: &Palette, x: i32, z:
 
 /// Highest incoming fluid block, or `NONE`.
 ///
-/// One-block steps need a predicted upper source at this face; only a marked
-/// fall spans a tall drop.
+/// A river neighbour higher than our column predicts falling water up to
+/// `upper - 1` for any drop of 2+ blocks; a one-block step needs a predicted
+/// upper source at this face and keeps `lower`.
 fn incoming_top(columns: &[WaterColumn; SIDE * SIDE], k: usize) -> i32 {
     let lower = columns[k].level;
     let mut top = WaterColumn::NONE;
@@ -511,13 +690,7 @@ fn incoming_top(columns: &[WaterColumn; SIDE * SIDE], k: usize) -> i32 {
         if neighbour.kind != SurfaceKind::River || upper <= lower {
             continue;
         }
-        let down_flow = columns[k].flow;
-        if upper.saturating_sub(lower) >= 2
-            && neighbour.flow == FlowClass::FallTop
-            && (down_flow == FlowClass::Plunge
-                || down_flow == FlowClass::FallTop
-                || columns[k].kind != SurfaceKind::River)
-        {
+        if upper.saturating_sub(lower) >= 2 {
             top = top.max(upper - 1);
         } else if columns[k].kind == SurfaceKind::River && upper == lower + 1 {
             top = top.max(lower);
@@ -587,10 +760,10 @@ fn patch_material(seed: u64, x: i32, z: i32, threshold: f64, rocky: bool) -> Opt
         PATCH_SCALE * 0.7,
     );
     Some(if rocky {
-        if pick < 0.5 {
-            BedMaterial::Cobble
-        } else {
+        if pick < 0.65 {
             BedMaterial::Gravel
+        } else {
+            BedMaterial::Sand
         }
     } else if pick < 0.33 {
         BedMaterial::Clay
@@ -610,7 +783,7 @@ fn is_rocky(column: &WaterColumn) -> bool {
             | FlowClass::Cascade
             | FlowClass::FallTop
             | FlowClass::Plunge
-    ) || matches!(column.bed_mat, BedMaterial::Cobble | BedMaterial::Gravel)
+    ) || matches!(column.bed_mat, BedMaterial::Gravel)
 }
 
 /// ВВ2: спецматериал, который сохраняет свою раскладку (болото, соль, туф).
@@ -644,17 +817,14 @@ fn bed_material(seed: u64, x: i32, z: i32, column: &WaterColumn) -> Option<BedMa
     }
 }
 
-/// ВВ2: материал герметизирующей стенки — подражает соседней поверхности,
-/// а на шумовом пятне берёт его материал.
+/// ВВ2: параметры для выбора материала герметизирующей стенки.
 #[derive(Clone, Copy)]
 struct WallProbe {
-    seed: u64,
     x: i32,
     z: i32,
     top: i32,
     shore: Option<BlockState>,
     special: bool,
-    rocky: bool,
 }
 
 fn wall_materials(
@@ -663,48 +833,51 @@ fn wall_materials(
     probe: &WallProbe,
 ) -> (BlockState, BlockState) {
     let WallProbe {
-        seed,
         x,
         z,
         top,
         shore,
         special,
-        rocky,
     } = *probe;
     if special {
         let material = shore.unwrap_or(palette.dirt);
         return (material, material);
     }
-    if let Some(material) = patch_material(seed, x, z, ORDINARY_SHORE_THRESHOLD, rocky)
-        && let Some(state) = palette.material_state(match material {
-            BedMaterial::Clay => BedMaterial::Sand,
-            other => other,
-        })
-    {
-        return (state, if rocky { palette.stone } else { palette.dirt });
-    }
-    let reference = context
-        .height(HeightmapType::OceanFloorWg, x, z)
-        .and_then(|height| context.block([x, height - 1, z]))
-        .or_else(|| context.block([x, top + 1, z]));
-    let Some(reference) = reference else {
+    // В первую очередь смотрим на реальную породу/поверхность склона:
+    // блок рядом (`OceanFloorWg - 1`), иначе блок ниже `top`.
+    let Some(reference) = wall_reference(context, x, z, top) else {
         return (palette.dirt, palette.dirt);
     };
     let key = reference.block();
+    wall_pair(key, palette, reference)
+}
+
+/// Выбор пары материалов для стенки по блоку поверхности соседа.
+fn wall_pair(key: BlockKey, palette: &Palette, reference: BlockState) -> (BlockState, BlockState) {
     if key == palette.stone.block() {
         (palette.stone, palette.stone)
-    } else if key == palette.surfaces[SNOW_SURFACE] {
-        (palette.snow, palette.dirt)
     } else if key == palette.surfaces[GRASS_SURFACE]
         || key == palette.surfaces[PODZOL_SURFACE]
         || key == palette.surfaces[MYCELIUM_SURFACE]
         || key == palette.surfaces[MOSS_SURFACE]
     {
         (palette.grass, palette.dirt)
+    } else if key == palette.surfaces[COARSE_DIRT_SURFACE]
+        || key == palette.surfaces[ROOTED_DIRT_SURFACE]
+        || key == palette.surfaces[MUD_SURFACE]
+        || key == palette.surfaces[DIRT_SURFACE]
+    {
+        (palette.dirt, palette.dirt)
+    } else if key == palette.surfaces[SNOW_SURFACE] {
+        (palette.snow, palette.dirt)
+    } else if key == palette.surfaces[SAND_SURFACE] {
+        // sand: use the reference.
+        (reference, palette.dirt)
     } else if palette.is_surface(key) {
         (palette.dirt, palette.dirt)
     } else {
-        (shore.unwrap_or(palette.dirt), palette.dirt)
+        // red_sand / gravel etc: use the reference.
+        (reference, palette.dirt)
     }
 }
 
@@ -714,7 +887,7 @@ fn material_id(material: BedMaterial) -> Option<&'static str> {
         BedMaterial::Sand => "minecraft:sand",
         BedMaterial::Gravel => "minecraft:gravel",
         BedMaterial::Clay => "minecraft:clay",
-        BedMaterial::Cobble => "minecraft:cobblestone",
+        BedMaterial::Cobble => "minecraft:gravel",
         BedMaterial::Mud => "minecraft:mud",
         BedMaterial::Moss => "minecraft:moss_block",
         BedMaterial::Tuff => "minecraft:tuff",
@@ -847,10 +1020,7 @@ mod tests {
         assert_eq!(material_id(BedMaterial::Sand), Some("minecraft:sand"));
         assert_eq!(material_id(BedMaterial::Gravel), Some("minecraft:gravel"));
         assert_eq!(material_id(BedMaterial::Clay), Some("minecraft:clay"));
-        assert_eq!(
-            material_id(BedMaterial::Cobble),
-            Some("minecraft:cobblestone")
-        );
+        assert_eq!(material_id(BedMaterial::Cobble), Some("minecraft:gravel"));
         assert_eq!(material_id(BedMaterial::Mud), Some("minecraft:mud"));
         assert_eq!(material_id(BedMaterial::Moss), Some("minecraft:moss_block"));
         assert_eq!(material_id(BedMaterial::Tuff), Some("minecraft:tuff"));
@@ -859,6 +1029,86 @@ mod tests {
             material_id(BedMaterial::Underwash),
             Some("minecraft:coarse_dirt")
         );
+    }
+
+    #[test]
+    fn material_mapping_has_no_cobblestone() {
+        for material in [
+            BedMaterial::Sand,
+            BedMaterial::Gravel,
+            BedMaterial::Clay,
+            BedMaterial::Cobble,
+            BedMaterial::Mud,
+            BedMaterial::Moss,
+            BedMaterial::Tuff,
+            BedMaterial::Salt,
+            BedMaterial::Underwash,
+        ] {
+            if let Some(id) = material_id(material) {
+                assert_ne!(id, "minecraft:cobblestone");
+            }
+        }
+    }
+
+    #[test]
+    fn seal_fill_top_allows_only_short_seams() {
+        assert_eq!(seal_fill_top(10, 10), Some(10));
+        assert_eq!(seal_fill_top(10, 11), Some(11));
+        assert_eq!(seal_fill_top(10, 12), None);
+        assert_eq!(seal_fill_top(10, 13), None);
+    }
+
+    #[test]
+    fn seal_fill_top_capped_joins_length_and_neighbor_cap() {
+        // Стык из двух блоков (10..=11) проходит, хотя бы капа соседа не мешает.
+        assert_eq!(seal_fill_top_capped(10, 11, 20), Some(11));
+        // Три блока — слишком высокий стык, даже если капа позволяет.
+        assert_eq!(seal_fill_top_capped(10, 12, 20), None);
+        // Стык короткий, но сосед ограничивает его сверху.
+        assert_eq!(seal_fill_top_capped(10, 11, 10), Some(10));
+        assert_eq!(seal_fill_top_capped(10, 11, 9), None);
+        // Капа ниже начала стыка — стенки не строим.
+        assert_eq!(seal_fill_top_capped(10, 12, 10), None);
+        assert_eq!(seal_fill_top_capped(10, 13, 12), None);
+    }
+
+    #[test]
+    fn wall_top_cap_of_uses_neighbor_support() {
+        assert_eq!(wall_top_cap_of(20, None), 20);
+        assert_eq!(wall_top_cap_of(20, Some(15)), 17);
+        assert_eq!(wall_top_cap_of(12, Some(15)), 12);
+    }
+
+    #[test]
+    fn solid_below_lowest_uses_max_seal_wall_height() {
+        assert!(solid_below_lowest(5, 10));
+        assert!(!solid_below_lowest(8, 10));
+        assert!(!solid_below_lowest(20, 10));
+    }
+
+    #[test]
+    fn clamp_top_from_solids_takes_min_support() {
+        assert_eq!(clamp_top_from_solids(&[]), None);
+        assert_eq!(clamp_top_from_solids(&[Some(5)]), Some(7));
+        assert_eq!(clamp_top_from_solids(&[None, Some(8)]), Some(10));
+        assert_eq!(clamp_top_from_solids(&[Some(5), Some(8)]), Some(7));
+        assert_eq!(
+            clamp_top_from_solids(&[Some(4), Some(6), Some(30)]),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn falling_start_is_clamped_by_lowest() {
+        assert_eq!(falling_start(7, 10), 10);
+        assert_eq!(falling_start(8, 10), 10);
+        assert_eq!(falling_start(12, 10), 13);
+    }
+
+    #[test]
+    fn is_rocky_ignores_cobble() {
+        let cobble = river_column(BedMaterial::Cobble, FlowClass::Calm);
+        assert!(!is_rocky(&cobble));
     }
 
     #[test]
@@ -918,6 +1168,22 @@ mod tests {
         // A lower or equal river is not incoming.
         columns[side_index(k, 1, 0)] = column(70, SurfaceKind::River, FlowClass::FallTop);
         assert_eq!(incoming_top(&columns, k), WaterColumn::NONE);
+    }
+
+    #[test]
+    fn incoming_top_allows_unmarked_tall_drops() {
+        let k = 9 * SIDE + 9;
+        let mut columns = [WaterColumn::default(); SIDE * SIDE];
+
+        // Any river neighbour with a drop of 2+ blocks predicts `upper - 1`,
+        // regardless of the neighbour's flow class.
+        columns[k] = column(70, SurfaceKind::River, FlowClass::Riffle);
+        columns[side_index(k, 1, 0)] = column(72, SurfaceKind::River, FlowClass::Riffle);
+        assert_eq!(incoming_top(&columns, k), 71);
+
+        // A cascade slope (Cascade -> Cascade) with a drop of 2+ blocks.
+        columns[side_index(k, 1, 0)] = column(75, SurfaceKind::River, FlowClass::Cascade);
+        assert_eq!(incoming_top(&columns, k), 74);
     }
 
     #[test]
@@ -983,27 +1249,21 @@ mod tests {
         for x in -48..48 {
             for z in -48..48 {
                 if let Some(material) = bed_material(11, x, z, &riffle) {
-                    assert!(matches!(
-                        material,
-                        BedMaterial::Gravel | BedMaterial::Cobble
-                    ));
+                    assert!(matches!(material, BedMaterial::Gravel | BedMaterial::Sand));
                     rocky += 1;
                 }
             }
         }
         assert!(
             rocky > 96 * 96 * 70 / 100,
-            "riffle must be mostly gravel/cobble, got {rocky}"
+            "riffle must be mostly gravel/sand, got {rocky}"
         );
 
         let rapid = river_column(BedMaterial::Sand, FlowClass::Rapid);
         for x in -16..16 {
             for z in -16..16 {
                 if let Some(material) = bed_material(5, x, z, &rapid) {
-                    assert!(matches!(
-                        material,
-                        BedMaterial::Gravel | BedMaterial::Cobble
-                    ));
+                    assert!(matches!(material, BedMaterial::Gravel | BedMaterial::Sand));
                 }
             }
         }
@@ -1045,7 +1305,7 @@ mod tests {
             for z in -12..12 {
                 assert!(matches!(
                     bed_material(3, x, z, &rocky_lake),
-                    None | Some(BedMaterial::Gravel | BedMaterial::Cobble)
+                    None | Some(BedMaterial::Gravel | BedMaterial::Sand)
                 ));
             }
         }

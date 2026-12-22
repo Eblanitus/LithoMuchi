@@ -14,6 +14,10 @@ mod render;
 mod s0_node_cost;
 mod shores;
 mod tune;
+#[cfg(feature = "vanilla-noise")]
+mod bank_relief;
+#[cfg(feature = "vanilla-noise")]
+mod vanilla_noise;
 mod vanilla_biomes;
 mod walls;
 mod water;
@@ -2717,6 +2721,23 @@ fn main() -> Result<(), String> {
         "shores" => cmd_shores(&args[1..]),
         "walls" => cmd_walls(&args[1..]),
         "water-leaks" => cmd_water_leaks(&args[1..]),
+        #[cfg(feature = "vanilla-noise")]
+        "bank-relief" => {
+            let opts = options_from(&args[1..])?;
+            let step = value(&args[1..], "--step")
+                .map(|s| s.parse::<usize>())
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(1);
+            bank_relief::run(
+                opts.seed,
+                opts.mode,
+                opts.version,
+                (opts.center_x, opts.center_z),
+                opts.size,
+                step,
+            )
+        }
         "water-points" => cmd_water_points(&args[1..]),
         "water-stats" => cmd_water_stats(&args[1..]),
         "river-profile-stats" => cmd_river_profile_stats(&args[1..]),
