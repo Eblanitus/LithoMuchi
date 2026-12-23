@@ -115,6 +115,7 @@ pub fn run(
     let mut lip_total = 0u64;
     let mut trench_total = 0u64;
     let mut leak_total = 0u64;
+    let mut edge_level_total = 0u64;
     let mut edge_total = 0u64;
     let mut lips: Vec<Defect> = Vec::new();
     let mut trenches: Vec<Defect> = Vec::new();
@@ -177,7 +178,7 @@ pub fn run(
                 // Утечка: соседняя (в 1 блоке) сухая колонка ниже зеркала воды.
                 if dist_sq == 1 {
                     edge_total += 1;
-                    if real_y < wet.level {
+                    if real_y < wet.level - 1 {
                         leak_total += 1;
                         leaks.push(Defect {
                             x,
@@ -193,6 +194,8 @@ pub fn run(
                             wx: wet.x,
                             wz: wet.z,
                         });
+                    } else if real_y == wet.level - 1 {
+                        edge_level_total += 1;
                     }
                 } else if dist_sq <= 4 {
                     edge_total += 1;
@@ -293,7 +296,7 @@ pub fn run(
                         if d <= 2 {
                             edge_total += 1;
                         }
-                        if d == 1 && !found_dry && real_y < level {
+                        if d == 1 && !found_dry && real_y < level - 1 {
                             leak_total += 1;
                             leaks.push(Defect {
                                 x,
@@ -309,6 +312,8 @@ pub fn run(
                                 wx,
                                 wz,
                             });
+                        } else if d == 1 && !found_dry && real_y == level - 1 {
+                            edge_level_total += 1;
                         }
                         if d <= 2 && real_y - level >= 4 {
                             trench_total += 1;
@@ -383,8 +388,12 @@ pub fn run(
         pct(trench_total, edge_total)
     );
     println!(
-        "утечки (вода выше сухой земли):      {leak_total} ({:.2} % от кромки)",
+        "утечки настоящие (real < level - 1): {leak_total} ({:.2} % от кромки)",
         pct(leak_total, edge_total)
+    );
+    println!(
+        "кромка вровень (real == level - 1):  {edge_level_total} ({:.2} % от кромки, справочно)",
+        pct(edge_level_total, edge_total)
     );
 
     lips.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| (a.x, a.z).cmp(&(b.x, b.z))));

@@ -133,6 +133,27 @@ def calm_surface_density_for_mode(original, mode: str, version: str) -> dict:
     )
 
 
+def water_cave_buffer_density(original, mode: str, version: str) -> dict:
+    """Thin solid shell under rivers and lakes: `max(vanilla, buffer)`.
+
+    `litospherity:water_cave_buffer` returns `-1e6` outside the shell (leaving
+    the vanilla density intact) and `1.0` inside it (solid), so vanilla noise
+    caves and aquifers cannot undercut the bed or the banks of our water
+    bodies. Only the water-update version changes terrain.
+    """
+    if version != "v1-dev-w":
+        return original
+    return {
+        "type": "minecraft:max",
+        "left": original,
+        "right": {
+            "type": "litospherity:water_cave_buffer",
+            "mode": mode,
+            "version": version,
+        },
+    }
+
+
 def generate(
     jar_path: str | Path,
     out_dir: str | Path,
@@ -195,8 +216,12 @@ def generate(
             "mode": mode,
             "version": version,
         }
-        s["noise_router"]["final_density"] = calm_surface_density_for_mode(
-            s["noise_router"]["final_density"],
+        s["noise_router"]["final_density"] = water_cave_buffer_density(
+            calm_surface_density_for_mode(
+                s["noise_router"]["final_density"],
+                mode=mode,
+                version=version,
+            ),
             mode=mode,
             version=version,
         )

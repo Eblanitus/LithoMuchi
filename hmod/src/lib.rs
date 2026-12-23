@@ -1,9 +1,9 @@
 //! Litospherity native `.hmod` entry point for Horizon (docs/PLAN-HORIZON-PORT.md).
 //!
-//! Registers density function types `litospherity:field` and
-//! `litospherity:lava_aquifer` (I-1 `#18350`), the `litospherity:water`
-//! feature type (I-3 `#21364`), plus the `/litospherity` informational server
-//! command.
+//! Registers density function types `litospherity:field`,
+//! `litospherity:lava_aquifer` (I-1 `#18350`) and
+//! `litospherity:water_cave_buffer`, the `litospherity:water` feature type
+//! (I-3 `#21364`), plus the `/litospherity` informational server command.
 
 pub mod density;
 pub mod flora;
@@ -17,7 +17,9 @@ use mod_api::{
     RunModCommandEvent, ServerHost, Text,
 };
 
-use crate::density::{DEFAULT_VERSION, FieldDensityType, LavaAquiferDensityType};
+use crate::density::{
+    DEFAULT_VERSION, FieldDensityType, LavaAquiferDensityType, WaterCaveBufferType,
+};
 
 /// Mod version matching `horizon-mod.toml`.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,6 +42,7 @@ impl Hooks for LitospherityMod {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
         registrar.register_density_function_type("field", FieldDensityType);
         registrar.register_density_function_type("lava_aquifer", LavaAquiferDensityType);
+        registrar.register_density_function_type("water_cave_buffer", WaterCaveBufferType);
         let feature = water::WaterFeature::resolve(|id| registrar.block_key(id));
         registrar.register_feature_type(water::FEATURE_NAME, water::config_fields(), feature);
         registrar

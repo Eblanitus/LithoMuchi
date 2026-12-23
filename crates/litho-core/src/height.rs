@@ -577,6 +577,21 @@ pub fn with_water_w_at(
     params: &Params,
     sample_pos: Option<(u64, f64, f64)>,
 ) -> HeightSample {
+    with_water_w_at_guarded(s0_macro, micro_dy, water, params, sample_pos, None)
+}
+
+/// То же, что `with_water_w_at`, но с локальным guard-уровнем соседней воды:
+/// если в одном блоке есть мокрое русло выше (`neighbor_max_level`), сухой
+/// берег поднимается до него, чтобы не было протечки п. 2 §4.
+pub fn with_water_w_at_guarded(
+    s0_macro: HeightSample,
+    micro_dy: f64,
+    water: &HydrologySample,
+    params: &Params,
+    sample_pos: Option<(u64, f64, f64)>,
+    neighbor_max_level: Option<f64>,
+) -> HeightSample {
+    let neighbor_guard = neighbor_max_level.unwrap_or(f64::NEG_INFINITY);
     let w = &params.water;
     let h = &params.height;
     let l = params.block.l_blocks;
@@ -665,20 +680,10 @@ pub fn with_water_w_at(
             // спад 1.5 блока на блок. Раньше радиус `be + 12` вырезал вокруг
             // 16-блочной подушки соседнюю долину и оставлял 7-блочный обрыв.
             if d <= be + 3.0 {
-                let steep_flow = matches!(
-                    hit.flow_class,
-                    FlowClass::Rapid | FlowClass::Cascade | FlowClass::FallTop
-                );
                 let guard = hit.flow_class != FlowClass::Calm
                     || hit.near_step
                     || (max_wet_level.is_finite() && max_wet_level > lvl);
-                let bank_h = if steep_flow {
-                    lvl + 1.0
-                } else if guard {
-                    lvl
-                } else {
-                    lvl - 1.0
-                };
+                let bank_h = (if guard { lvl } else { lvl - 1.0 }).max(neighbor_guard);
                 let floor = bank_h - (d - be).max(0.0) * 1.5;
                 protect_floor = protect_floor.max(floor);
             }
@@ -763,27 +768,11 @@ pub fn with_water_w_at(
             s_wall
         };
         let confluence_step = max_wet_level.is_finite() && max_wet_level > level;
-        let steep_flow = matches!(
-            hit.flow_class,
-            FlowClass::Rapid | FlowClass::Cascade | FlowClass::FallTop
-        );
         let guard_step = hit.flow_class != FlowClass::Calm || hit.near_step || confluence_step;
-        let bank_level = if steep_flow {
-            level + 1.0
-        } else if guard_step {
-            level
-        } else {
-            level - 1.0
-        };
+        let bank_level = (if guard_step { level } else { level - 1.0 }).max(neighbor_guard);
         // Подъём склона над краем поймы: держим один и тот же старт у поймы
         // и у склона, чтобы на `dp == fp` не было ступеньки.
-        let bank_base = if steep_flow {
-            2.0
-        } else if guard_step {
-            1.0
-        } else {
-            0.0
-        };
+        let bank_base = if guard_step { 1.0 } else { 0.0 };
         let mut base_key = None;
         let candidate = if d_abs <= half {
             if braided {
@@ -891,8 +880,29 @@ pub fn with_water_w_at(
             let x = d_floor; // d' − fp ≥ 0
             match hit.valley_class {
                 crate::water_profile::ValleyClass::Canyon => {
-                    // Ступени каньона: +1 + H_step · ceil(x / L_step).
-                    level + 1.0 + w.canyon_step_blocks * (x / w.canyon_step_every).ceil()
+                    // Ступени каньона: непрерывный подъём от края поймы
+                    // (`level + bank_base`) к первому уступу и плавные подъёмы
+                    // между уступами (в узлах `k * canyon_step_every` — прежние
+                    // значения `+1 + H_step · k`, без обрыва на краю берега).
+                    let every = w.canyon_step_every.max(1e-6);
+                    let steps = (x / every).max(0.0);
+                    let k = steps.floor();
+                    let frac = steps - k;
+                    if k < 1.0 {
+                        let t = smoothstep(0.0, 1.0, steps.clamp(0.0, 1.0));
+                        lerp(
+                            level + bank_base,
+                            level + 1.0 + w.canyon_step_blocks,
+                            t,
+                        )
+                    } else {
+                        let lo = level + 1.0 + w.canyon_step_blocks * k;
+                        lerp(
+                            lo,
+                            lo + w.canyon_step_blocks,
+                            smoothstep(0.0, 1.0, frac),
+                        )
+                    }
                 }
                 crate::water_profile::ValleyClass::GlacialU => {
                     // Парабола до 16 блоков, дальше 4 блока вверх на блок вбок.
@@ -926,6 +936,14 @@ pub fn with_water_w_at(
                     level + target
                 }
             }
+        };
+        // Плавный стык склона с кромкой берега при `fp == 0`: старт склона
+        // (`level + bank_base`) на блок выше `bank_level`, поэтому без
+        // сглаживания на краю `bank_edge` получается обрыв в 1 блок.
+        let candidate = if fp <= 0.0 && d_abs > bank_edge && d_floor < 1.0 {
+            lerp(bank_level, candidate, smoothstep(0.0, 1.0, d_floor))
+        } else {
+            candidate
         };
         // Дальняя сухая пойма/склон (`d_abs > bank_edge`) не должна подрезать
         // русло и берег другой, более высокой реки.

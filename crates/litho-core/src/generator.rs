@@ -2485,12 +2485,25 @@ impl Generator {
             sampled_indices.push(index);
         }
         let reach_end = channels.reaches()[reach].end;
+        // ВО (v1-dev-w): берег `B` берётся по полному S0 (`surface_y`, а не
+        // только макро-составляющей) и с дополнительными пробами на 2/4/6
+        // блоков дальше кромки — зеркало опускается под реальный рельеф
+        // склонов, а не висит над ними по макро-оценке.
+        let water_update = self.params.version.is_water_update();
         let sample_station = |index: usize| {
             let (point, core_l, normal, _) = axis[index];
             let edge_l = 0.5 * core_l + water.bank_probe_blocks / l;
             let mut bank: Option<f64> = None;
             let mut center: Option<WProbe> = None;
-            for offset_l in [0.0, edge_l, -edge_l] {
+            let mut offsets: Vec<f64> = vec![0.0, edge_l, -edge_l];
+            if water_update {
+                for extra in [2.0, 4.0, 6.0] {
+                    let off = edge_l + extra / l;
+                    offsets.push(off);
+                    offsets.push(-off);
+                }
+            }
+            for offset_l in offsets {
                 let (px, pz) = to_blocks(point.add(normal.scale(offset_l)));
                 if let Some(probe) = self.w_probe_impl(
                     px,
@@ -2501,7 +2514,12 @@ impl Generator {
                         ProbeClimate::HeightOnly
                     },
                 ) {
-                    bank = Some(bank.map_or(probe.macro_y, |old: f64| old.min(probe.macro_y)));
+                    let height = if water_update {
+                        self.s0_from_probe(probe).surface_y()
+                    } else {
+                        probe.macro_y
+                    };
+                    bank = Some(bank.map_or(height, |old: f64| old.min(height)));
                     if offset_l == 0.0 {
                         center = Some(probe);
                     }
@@ -2683,6 +2701,18 @@ impl Generator {
                 }
             }
         }
+        // ВО (v1-dev-w): уклон зеркала вверх по течению не круче порога
+        // каскада (1/4) — всё круче описывается ступенями/водопадами `falls`.
+        // Ограничивает завышенные уровни на перегибах профиля.
+        if water_update {
+            let grade = 0.25;
+            for i in (0..n.saturating_sub(1)).rev() {
+                let cap = level[i + 1] + grade * (cum_blocks[i + 1] - cum_blocks[i]);
+                if level[i] > cap {
+                    level[i] = cap;
+                }
+            }
+        }
         // п. 7 / 5.3: уклон окна 32 блока русла (±16 блоков от пробы).
         let half_window = 16.0_f64;
         let mut slope: Vec<f64> = vec![0.0; n];
@@ -2742,9 +2772,14 @@ impl Generator {
                 gp: gp[i].unwrap_or(0.0),
             });
         }
-        // Защита берегов в пределах 7 блоков вдоль русла от любой ступеньки
-        // зеркала (`floor(up) > floor(down)`) или неспокойного участка потока.
-        const STEP_GUARD_BLOCKS: f64 = 7.0;
+        // Защита берегов в пределах 3 блоков вдоль русла (`v1-dev-w`) от любой
+        // ступеньки зеркала (`floor(up) > floor(down)`) или неспокойного участка
+        // потока. У прежних версий оставлен радиус 7 блоков.
+        let step_guard_blocks = if self.params.version.is_water_update() {
+            3.0
+        } else {
+            7.0
+        };
         let mut near_step = vec![false; n - 1];
         let mut last_event = if entry.is_some_and(|e| e.floor() > level[0].floor()) {
             0.0
@@ -2755,7 +2790,7 @@ impl Generator {
             if level[i].floor() > level[i + 1].floor() || classes[i].flow != FlowClass::Calm {
                 near_step[i] = true;
                 last_event = cum_blocks[i + 1];
-            } else if cum_blocks[i] - last_event <= STEP_GUARD_BLOCKS {
+            } else if cum_blocks[i] - last_event <= step_guard_blocks {
                 near_step[i] = true;
             }
         }
@@ -2764,7 +2799,7 @@ impl Generator {
             if level[i].floor() > level[i + 1].floor() || classes[i].flow != FlowClass::Calm {
                 near_step[i] = true;
                 next_event = cum_blocks[i];
-            } else if next_event - cum_blocks[i + 1] <= STEP_GUARD_BLOCKS {
+            } else if next_event - cum_blocks[i + 1] <= step_guard_blocks {
                 near_step[i] = true;
             }
         }
@@ -2789,6 +2824,76 @@ impl Generator {
             fan,
             near_step,
         })
+    }
+
+    /// Локальный guard берега `v1-dev-w`: для сухой колонки в полосе берега
+    /// (`half < d_abs <= bank_edge`) ищет в четырёх соседних колонках мокрое
+    /// ядро русла с более высоким зеркалом. Если оно есть, берег обязан быть
+    /// не ниже него (§4, п. 2). Возвращает максимальный такой уровень.
+    fn bank_neighbor_level(
+        &self,
+        x: f64,
+        z: f64,
+        water: &HydrologySample,
+    ) -> Option<f64> {
+        if !self.params.version.is_water_update() {
+            return None;
+        }
+        let hit = water.channels.nearest?;
+        let level = hit.level_blocks?.floor();
+        if hit.flow_class == crate::water_profile::FlowClass::Calm && !hit.near_step {
+            return None;
+        }
+        let l = self.params.block.l_blocks;
+        let w_blocks = (hit.core_l * l).max(1.0);
+        let braided =
+            hit.valley_class == crate::water_profile::ValleyClass::Braided;
+        let estuary = water.estuary.clamp(0.0, 1.0);
+        let half = if braided {
+            1.25 * w_blocks
+        } else {
+            0.5 * w_blocks * (1.0 + estuary)
+        };
+        let d_abs = hit.distance_l * l;
+        let bar_width = 0.5 * (hit.side * hit.bend).max(0.0) * hit.core_l * l;
+        let bank_edge = half + 2.0 + bar_width;
+        if !(d_abs > half && d_abs <= bank_edge) {
+            return None;
+        }
+        let mut max_level: Option<f64> = None;
+        for (dx, dz) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let Ok(geometry) = self.cached_hydrology_queries(x + dx, z + dz, true) else {
+                continue;
+            };
+            if let Some(lake) = geometry
+                .lakes
+                .water_hit
+                .filter(|h| h.inside && h.kind.has_water())
+                && let Some(nlv) = lake.level_blocks
+            {
+                let nlv = nlv.floor();
+                if nlv > level {
+                    max_level = Some(max_level.map_or(nlv, |m: f64| m.max(nlv)));
+                }
+            }
+            let Some(nh) = geometry.channels.nearest else {
+                continue;
+            };
+            let Some(nlv) = nh.level_blocks else {
+                continue;
+            };
+            let nw = (nh.core_l * l).max(1.0);
+            let nhalf = if nh.valley_class == crate::water_profile::ValleyClass::Braided {
+                1.25 * nw
+            } else {
+                0.5 * nw * (1.0 + estuary)
+            };
+            if nh.distance_l * l <= nhalf && nlv.floor() > level {
+                let nlv = nlv.floor();
+                max_level = Some(max_level.map_or(nlv, |m: f64| m.max(nlv)));
+            }
+        }
+        max_level
     }
 
     /// `T` звена по его первой вершине: низший из трёх `S0` (ось и два
@@ -3394,12 +3499,14 @@ impl Generator {
                     &self.params,
                 );
                 let micro_dy = dry.surface_y - macro_h.surface_y;
-                let cut = crate::height::with_water_w_at(
+                let neighbor_max = self.bank_neighbor_level(x, z, &water);
+                let cut = crate::height::with_water_w_at_guarded(
                     macro_h,
                     micro_dy,
                     &water,
                     &self.params,
                     Some((self.seed, x, z)),
+                    neighbor_max,
                 );
                 let cut = crate::height::swamp_hummocks_w(
                     cut,

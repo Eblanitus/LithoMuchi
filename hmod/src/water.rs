@@ -223,15 +223,20 @@ impl FeatureType for WaterFeature {
                     }
                     y += 1;
                 }
+                // Fill only down to the modeled bed: `floor` itself is never
+                // water, and water never tunnels into air below it. If the bed
+                // block was carved away (e.g. by a vanilla cave), the `under`
+                // pass below restores it at `floor` instead of leaving a
+                // hanging plug over a flooded cave.
+                let (fill_top, fill_floor) = fill_range(from, floor, min_y);
                 let mut lowest = from + 1;
-                let stop = min_y.max(floor - 2);
-                let mut y = from;
-                while y >= stop {
+                let mut y = fill_top;
+                while y >= fill_floor {
                     let pos = [x, y, z];
                     let Some(old) = context.block(pos) else {
                         return Ok(false);
                     };
-                    if old.block() == palette.bedrock || (y <= floor && !context.is_air(old)) {
+                    if old.block() == palette.bedrock {
                         break;
                     }
                     if old != palette.water && !context.set_block(pos, palette.water, flags) {
@@ -253,6 +258,7 @@ impl FeatureType for WaterFeature {
                     return Ok(false);
                 };
                 if context.is_air(old) {
+                    // The modeled bed block is missing: restore it at `floor`.
                     if !context.set_block(under, palette.stone, flags) {
                         return Ok(false);
                     }
@@ -567,6 +573,14 @@ fn mode_for_height(min_y: i32, max_y: i32) -> Mode {
 
 fn side_index(k: usize, dx: isize, dz: isize) -> usize {
     (k as isize + dz * SIDE as isize + dx) as usize
+}
+
+/// Диапазон Y, который заливка может заполнить водой: от `from` вниз до
+/// `min_y.max(floor + 1)`. Сам `floor` (смоделированное дно) водой никогда не
+/// становится: если блок дна вырезан пещерой, проход `under` восстанавливает
+/// его в `floor`, а не топит и не прогрызает воздух под дном.
+fn fill_range(from: i32, floor: i32, min_y: i32) -> (i32, i32) {
+    (from, min_y.max(floor.saturating_add(1)))
 }
 
 /// Максимальный верх стенки для стыка, начинающегося в `bottom`: стыки
@@ -1309,5 +1323,53 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn fill_range_stops_on_the_bed_and_never_tunnels_below_it() {
+        // River at level 66 with its bed at 64: water only at y=65; y=64 is the
+        // bed block (bed material or, when missing, the restored stone).
+        assert_eq!(fill_range(65, 64, -64), (65, 65));
+        // Higher bed: every block strictly above the bed is water.
+        assert_eq!(fill_range(70, 64, -64), (70, 65));
+        // Bed below the world floor: fill stops at min_y.
+        assert_eq!(fill_range(65, -70, -64), (65, -64));
+    }
+
+    #[test]
+    fn carved_bed_is_restored_at_floor_not_plugged_below_a_cave() {
+        // Column: water level 66, modeled bed 64 (`floor`), vanilla cave carved
+        // 60..=63 right under it and the bed block itself missing (air).
+        let (from, floor, min_y) = (65, 64, -64);
+        let mut blocks: std::collections::BTreeMap<i32, &'static str> =
+            (55..=63).map(|y| (y, "air")).collect();
+        blocks.insert(64, "air");
+        blocks.insert(59, "stone");
+
+        let (top, bottom) = fill_range(from, floor, min_y);
+        let mut lowest = from + 1;
+        let mut y = top;
+        while y >= bottom {
+            if blocks.get(&y).copied().unwrap_or("air") == "bedrock" {
+                break;
+            }
+            blocks.insert(y, "water");
+            lowest = y;
+            y -= 1;
+        }
+        assert_eq!(lowest, 65);
+        let under = lowest - 1;
+        if blocks[&under] == "air" {
+            blocks.insert(under, "stone");
+        }
+        assert_eq!(blocks[&65], "water");
+        assert_eq!(
+            blocks[&64], "stone",
+            "missing bed is restored at the bed level"
+        );
+        for y in 60..=63 {
+            assert_eq!(blocks[&y], "air", "cave under the bed stays dry at y={y}");
+        }
+        assert_eq!(blocks[&59], "stone");
     }
 }

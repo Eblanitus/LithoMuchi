@@ -12,6 +12,7 @@ from hmod_resources import (
     OWNED_DF_NAMES,
     calm_surface_density_for_mode,
     generate,
+    water_cave_buffer_density,
 )
 
 
@@ -280,6 +281,39 @@ class HmodResourcesTest(unittest.TestCase):
                     out / "data/litospherity/worldgen/placed_feature/water_flora.json"
                 ).exists()
             )
+
+    def test_water_cave_buffer_wraps_final_density(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jar = root / "26.3.jar"
+            out = root / "hmod"
+            make_synthetic_server_jar(jar)
+            generate(jar, out, version="v1-dev-w")
+
+            for mode in MODES:
+                ns = json.loads(
+                    (out / f"data/litospherity/worldgen/noise_settings/{mode}.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                fd = ns["noise_router"]["final_density"]
+                self.assertEqual(fd["type"], "minecraft:max")
+                self.assertEqual(
+                    fd["right"],
+                    {
+                        "type": "litospherity:water_cave_buffer",
+                        "mode": mode,
+                        "version": "v1-dev-w",
+                    },
+                )
+                # The calm wrapper stays inside the max, untouched.
+                self.assertEqual(fd["left"]["type"], "minecraft:range_choice")
+
+            wrapped = water_cave_buffer_density({"type": "minecraft:add"}, "gameplay", "v1-dev-w")
+            self.assertEqual(wrapped["type"], "minecraft:max")
+            self.assertEqual(wrapped["left"], {"type": "minecraft:add"})
+            plain = {"type": "minecraft:add"}
+            self.assertIs(water_cave_buffer_density(plain, "gameplay", "v1-dev-r2"), plain)
 
     def test_calm_wrapper_tags_mode_and_version(self):
         expr = calm_surface_density_for_mode("litospherity:gameplay/final_density", "gameplay", "v1-dev-w")

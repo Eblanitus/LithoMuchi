@@ -1,9 +1,11 @@
 //! Horizon `DensityFunctionType` / `DensityFunction` implementations for
-//! `litospherity:field` and `litospherity:lava_aquifer` (step Г4, I-1 `#18350`).
+//! `litospherity:field`, `litospherity:lava_aquifer` (step Г4, I-1 `#18350`)
+//! and `litospherity:water_cave_buffer` (water update: thin solid shell under
+//! rivers and lakes so vanilla noise caves and aquifers cannot undercut them).
 
 use std::sync::Arc;
 
-use litho_core::{Field, GenVersion, Mode, to_f32};
+use litho_core::{Field, GenVersion, Mode, SurfaceKind, WaterColumn, to_f32};
 use mod_api::{DensityFunction, DensityFunctionType};
 
 use crate::json::parse_object_strings;
@@ -263,6 +265,279 @@ impl DensityFunction for LavaAquiferDensity {
     }
 }
 
+/// Safe finite range for `litospherity:water_cave_buffer`.
+///
+/// The node is wired as `max(vanilla_final_density, buffer)`: outside the shell
+/// it returns [`WATER_CAVE_BUFFER_OPEN`] (`-1e6`, exactly representable in
+/// `f32` and the floor vanilla itself uses for pillars), inside it returns
+/// [`WATER_CAVE_BUFFER_SOLID`]. Both values live in this range.
+pub const WATER_CAVE_BUFFER_RANGE: [f32; 2] = [-1_000_000.0, 1.0];
+
+/// Value returned outside the sealed shell: `max(old, OPEN)` leaves `old` intact.
+pub const WATER_CAVE_BUFFER_OPEN: f32 = -1_000_000.0;
+
+/// Value returned inside the sealed shell: `max(old, SOLID) >= 1.0` is solid.
+pub const WATER_CAVE_BUFFER_SOLID: f32 = 1.0;
+
+/// Shell depth below a wet column's bed, in blocks: `bed - 5 ..= bed`.
+pub const WATER_CAVE_BUFFER_DEPTH: i32 = 6;
+
+/// Horizontal radius in blocks (Euclidean) around a dry column whose wet
+/// neighbours widen the shell up to the mirror (`level - 1`).
+pub const WATER_CAVE_BUFFER_RADIUS: i32 = 3;
+
+/// A dry column only searches neighbours when `calm` is below this gate.
+///
+/// A dry column within [`WATER_CAVE_BUFFER_RADIUS`] blocks of a wet column has
+/// `calm <= smoothstep(1.5, 6.0, 3.0) = 0.26` (gameplay) or
+/// `smoothstep(2.0, 10.0, 3.0) = 0.043` (scientific); lake pads only lower it.
+/// So `0.3` keeps every column that can have a wet neighbour in radius while
+/// skipping the rest of the calm corridor.
+pub const WATER_CAVE_BUFFER_CALM_GATE: f64 = 0.3;
+
+const BAND_CACHE_SIZE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BandKey {
+    seed: i64,
+    x: i32,
+    z: i32,
+    mode: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BandEntry {
+    key: Option<BandKey>,
+    band: Option<(i32, i32)>,
+}
+
+impl BandEntry {
+    const EMPTY: Self = Self {
+        key: None,
+        band: None,
+    };
+}
+
+thread_local! {
+    static BAND_CACHE: std::cell::RefCell<Vec<BandEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn mode_tag(mode: Mode) -> u8 {
+    match mode {
+        Mode::Gameplay => 0,
+        Mode::Scientific => 1,
+    }
+}
+
+#[inline]
+fn band_hash(key: BandKey) -> usize {
+    let mut h = key.seed as u64;
+    h ^= (key.x as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = h.rotate_left(27).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (key.z as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h = h.rotate_left(31) ^ (u64::from(key.mode) << 56);
+    (h ^ (h >> 33)) as usize
+}
+
+/// A column the water feature fills: above the sea, or the sea-mouth river
+/// (level 63, river only), mirroring `hmod/src/water.rs`.
+#[inline]
+fn is_wet_column(column: &WaterColumn) -> bool {
+    column.level != WaterColumn::NONE
+        && (column.level > crate::water::SEA_LEVEL
+            || (column.level == crate::water::SEA_LEVEL && column.kind == SurfaceKind::River))
+}
+
+/// Inclusive Y band `(lo, hi)` sealed to solid for `(x, z)`, or `None` when
+/// the column is not part of the shell.
+fn water_cave_band(generator: &litho_core::Generator, x: i32, z: i32) -> Option<(i32, i32)> {
+    let own = generator.water_column(f64::from(x), f64::from(z));
+    if is_wet_column(&own) {
+        if own.bed == WaterColumn::NONE {
+            return None;
+        }
+        return Some((own.bed.saturating_sub(WATER_CAVE_BUFFER_DEPTH - 1), own.bed));
+    }
+    // Dry column: the shell only exists beside water. `calm` is 1.0 far from
+    // wet channels and lakes, so this cheap gate skips the neighbour search.
+    let calm = generator.field_column(Field::Calm, f64::from(x), f64::from(z));
+    if calm.is_nan() || calm >= WATER_CAVE_BUFFER_CALM_GATE {
+        return None;
+    }
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for dz in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+        for dx in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+            if (dx == 0 && dz == 0)
+                || dx * dx + dz * dz > WATER_CAVE_BUFFER_RADIUS * WATER_CAVE_BUFFER_RADIUS
+            {
+                continue;
+            }
+            let (Some(nx), Some(nz)) = (x.checked_add(dx), z.checked_add(dz)) else {
+                continue;
+            };
+            let neighbor = generator.water_column(f64::from(nx), f64::from(nz));
+            if !is_wet_column(&neighbor) || neighbor.bed == WaterColumn::NONE {
+                continue;
+            }
+            lo = lo.min(neighbor.bed.saturating_sub(WATER_CAVE_BUFFER_DEPTH - 1));
+            hi = hi.max(neighbor.level.saturating_sub(1));
+        }
+    }
+    if lo > hi {
+        return None;
+    }
+    let hi = hi.min(own.surface);
+    (hi >= lo).then_some((lo, hi))
+}
+
+/// Band with a thread-local direct-mapped 2D cache (mode is part of the key;
+/// the cache is only consulted for the water-update version).
+fn cached_water_cave_band(
+    generator: &litho_core::Generator,
+    seed: i64,
+    x: i32,
+    z: i32,
+    mode: Mode,
+) -> Option<(i32, i32)> {
+    let key = BandKey {
+        seed,
+        x,
+        z,
+        mode: mode_tag(mode),
+    };
+    let slot = band_hash(key) & (BAND_CACHE_SIZE - 1);
+    let cached = BAND_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .get(slot)
+            .filter(|entry| entry.key == Some(key))
+            .map(|entry| entry.band)
+    });
+    if let Some(band) = cached {
+        return band;
+    }
+    let band = water_cave_band(generator, x, z);
+    BAND_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(BAND_CACHE_SIZE, BandEntry::EMPTY);
+        }
+        cache[slot] = BandEntry {
+            key: Some(key),
+            band,
+        };
+    });
+    band
+}
+
+/// `{"type": "litospherity:water_cave_buffer", "mode": "gameplay"|"scientific", "version": "v1-dev-w"}`
+pub struct WaterCaveBufferType;
+
+impl DensityFunctionType for WaterCaveBufferType {
+    fn decode(&self, json: &str) -> Result<Arc<dyn DensityFunction>, String> {
+        let fields = parse_object_strings(json)?;
+        let (mode, version) = parse_mode_and_version(&fields, "litospherity:water_cave_buffer")?;
+        Ok(Arc::new(WaterCaveBuffer { mode, version }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaterCaveBuffer {
+    pub mode: Mode,
+    pub version: GenVersion,
+}
+
+impl WaterCaveBuffer {
+    #[inline]
+    fn value_in_band(band: Option<(i32, i32)>, y: i32) -> f32 {
+        match band {
+            Some((lo, hi)) if y >= lo && y <= hi => WATER_CAVE_BUFFER_SOLID,
+            _ => WATER_CAVE_BUFFER_OPEN,
+        }
+    }
+}
+
+impl DensityFunction for WaterCaveBuffer {
+    fn range(&self) -> [f32; 2] {
+        WATER_CAVE_BUFFER_RANGE
+    }
+
+    fn varies_with_y(&self) -> bool {
+        true
+    }
+
+    fn sample(&self, position: [i32; 3], seed: i64) -> f32 {
+        if !self.version.is_water_update() {
+            return WATER_CAVE_BUFFER_OPEN;
+        }
+        let Ok(generator) = generator_for(seed, self.version, self.mode) else {
+            return WATER_CAVE_BUFFER_OPEN;
+        };
+        let band = cached_water_cave_band(
+            generator.as_ref(),
+            seed,
+            position[0],
+            position[2],
+            self.mode,
+        );
+        Self::value_in_band(band, position[1])
+    }
+
+    fn fill(
+        &self,
+        origin: [i32; 3],
+        step: [i32; 3],
+        count: [usize; 3],
+        seed: i64,
+        out: &mut [f32],
+    ) {
+        let total = count[0]
+            .checked_mul(count[1])
+            .and_then(|n| n.checked_mul(count[2]))
+            .expect("litospherity:water_cave_buffer fill volume overflow");
+        assert!(
+            out.len() >= total,
+            "litospherity:water_cave_buffer fill buffer too short: {} < {total}",
+            out.len()
+        );
+        if total == 0 {
+            return;
+        }
+        if !self.version.is_water_update() {
+            out[..total].fill(WATER_CAVE_BUFFER_OPEN);
+            return;
+        }
+        let generator = generator_for(seed, self.version, self.mode).ok();
+
+        // Buffer layout is strictly Y fastest, then X, then Z; the band is a 2D
+        // property of the column, so it is resolved once per (x, z).
+        let mut index = 0;
+        for iz in 0..count[2] {
+            let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
+            for ix in 0..count[0] {
+                let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
+                let band = generator.as_deref().and_then(|generator| {
+                    cached_water_cave_band(generator, seed, bx, bz, self.mode)
+                });
+                let end = index + count[1];
+                match band {
+                    None => out[index..end].fill(WATER_CAVE_BUFFER_OPEN),
+                    Some((lo, hi)) => {
+                        for (iy, value) in out[index..end].iter_mut().enumerate() {
+                            let by = origin[1].wrapping_add((iy as i32).wrapping_mul(step[1]));
+                            *value = Self::value_in_band(Some((lo, hi)), by);
+                        }
+                    }
+                }
+                index = end;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +650,294 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn water_cave_buffer_decode_valid_and_invalid_configs() {
+        let df = WaterCaveBufferType
+            .decode(
+                r#"{"type":"litospherity:water_cave_buffer","mode":"gameplay","version":"v1-dev-w"}"#,
+            )
+            .unwrap();
+        assert_eq!(df.range(), WATER_CAVE_BUFFER_RANGE);
+        assert!(df.varies_with_y());
+        for bad in [
+            r#"{"type":"litospherity:water_cave_buffer"}"#,
+            r#"{"type":"litospherity:water_cave_buffer","mode":"nope"}"#,
+            r#"{"type":"litospherity:water_cave_buffer","mode":"gameplay","version":"v1"}"#,
+            r#"{"type":"litospherity:water_cave_buffer","mode":"gameplay","version":"v9"}"#,
+        ] {
+            assert!(WaterCaveBufferType.decode(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The water feature's known 1-block-plug suspension (seed 42, gameplay,
+    /// v1-dev-w): a river at level 66 with its bed at 64.
+    const RIVER: (i32, i32) = (-73, 133);
+
+    #[test]
+    fn water_cave_buffer_seals_shell_below_wet_bed_only() {
+        let seed = 42_i64;
+        let g = Generator::new(seed, Mode::Gameplay, GenVersion::V1DevW).unwrap();
+        let c = g.water_column(f64::from(RIVER.0), f64::from(RIVER.1));
+        assert!(is_wet_column(&c), "expected a wet river column, got {c:?}");
+        let band = water_cave_band(&g, RIVER.0, RIVER.1).expect("wet column has a band");
+        assert_eq!(band, (c.bed - 5, c.bed));
+        assert_eq!(band.1, 64, "shell tops out on the bed, not the water");
+        let df = WaterCaveBuffer {
+            mode: Mode::Gameplay,
+            version: GenVersion::V1DevW,
+        };
+        for y in band.0..=band.1 {
+            assert_eq!(
+                df.sample([RIVER.0, y, RIVER.1], seed),
+                WATER_CAVE_BUFFER_SOLID,
+                "y={y}"
+            );
+        }
+        // Deep caves below the shell and the water body above the bed stay open.
+        assert_eq!(
+            df.sample([RIVER.0, band.0 - 1, RIVER.1], seed),
+            WATER_CAVE_BUFFER_OPEN
+        );
+        assert_eq!(
+            df.sample([RIVER.0, c.level - 1, RIVER.1], seed),
+            WATER_CAVE_BUFFER_OPEN
+        );
+        assert_eq!(
+            df.sample([RIVER.0, band.1 + 1, RIVER.1], seed),
+            WATER_CAVE_BUFFER_OPEN
+        );
+    }
+
+    #[test]
+    fn water_cave_buffer_dry_bank_seals_up_to_mirror() {
+        let seed = 42_i64;
+        let g = Generator::new(seed, Mode::Gameplay, GenVersion::V1DevW).unwrap();
+        // Find a dry bank column next to the river whose band exists.
+        let mut bank = None;
+        for dz in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+            for dx in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+                let (x, z) = (RIVER.0 + dx, RIVER.1 + dz);
+                let c = g.water_column(f64::from(x), f64::from(z));
+                if is_wet_column(&c) {
+                    continue;
+                }
+                if let Some(band) = water_cave_band(&g, x, z) {
+                    bank = Some((x, z, c, band));
+                    break;
+                }
+            }
+            if bank.is_some() {
+                break;
+            }
+        }
+        let (x, z, own, band) = bank.expect("a dry bank column beside the river must be sealed");
+        assert!(water_cave_band(&g, x, z).is_some());
+        // Expected band from the wet neighbours in radius 3.
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        for dz in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+            for dx in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+                if dx * dx + dz * dz > WATER_CAVE_BUFFER_RADIUS * WATER_CAVE_BUFFER_RADIUS {
+                    continue;
+                }
+                let n = g.water_column(f64::from(x + dx), f64::from(z + dz));
+                if is_wet_column(&n) {
+                    lo = lo.min(n.bed - 5);
+                    hi = hi.max(n.level - 1);
+                }
+            }
+        }
+        assert!(lo <= hi);
+        assert_eq!(band, (lo, hi.min(own.surface)));
+        assert!(band.1 <= own.surface, "must not seal air above the bank");
+        assert!(
+            band.1 >= 65 - 1,
+            "mirror of the river is sealed on the bank"
+        );
+
+        let df = WaterCaveBuffer {
+            mode: Mode::Gameplay,
+            version: GenVersion::V1DevW,
+        };
+        for y in band.0..=band.1 {
+            assert_eq!(df.sample([x, y, z], seed), WATER_CAVE_BUFFER_SOLID, "y={y}");
+        }
+        assert_eq!(df.sample([x, band.0 - 1, z], seed), WATER_CAVE_BUFFER_OPEN);
+        assert_eq!(df.sample([x, band.1 + 1, z], seed), WATER_CAVE_BUFFER_OPEN);
+
+        // A column far from any water (calm at the top of its ramp) has no band.
+        let (fx, fz) = (RIVER.0 + 64, RIVER.1 + 64);
+        assert!(
+            g.field_column(Field::Calm, f64::from(fx), f64::from(fz))
+                >= WATER_CAVE_BUFFER_CALM_GATE
+        );
+        assert_eq!(water_cave_band(&g, fx, fz), None);
+        assert_eq!(df.sample([fx, 64, fz], seed), WATER_CAVE_BUFFER_OPEN);
+    }
+
+    #[test]
+    fn water_cave_buffer_fill_matches_sample_and_layout() {
+        let seed = 42_i64;
+        let mode = Mode::Gameplay;
+        let df = WaterCaveBuffer {
+            mode,
+            version: GenVersion::V1DevW,
+        };
+        let [lo, hi] = df.range();
+        // Unit steps covering the river and its banks; Y fastest, then X, then Z.
+        let origin = [RIVER.0 - 3, 58, RIVER.1 - 4];
+        let step = [1, 1, 1];
+        let count = [8, 9, 9];
+        let mut buf = vec![f32::NAN; count[0] * count[1] * count[2]];
+        df.fill(origin, step, count, seed, &mut buf);
+        let mut idx = 0;
+        let mut solid = 0;
+        for iz in 0..count[2] {
+            let z = origin[2] + iz as i32 * step[2];
+            for ix in 0..count[0] {
+                let x = origin[0] + ix as i32 * step[0];
+                for iy in 0..count[1] {
+                    let y = origin[1] + iy as i32 * step[1];
+                    let expected = df.sample([x, y, z], seed);
+                    assert!(expected.is_finite() && expected >= lo && expected <= hi);
+                    assert_eq!(buf[idx].to_bits(), expected.to_bits(), "({x},{y},{z})");
+                    if expected == WATER_CAVE_BUFFER_SOLID {
+                        solid += 1;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        assert!(
+            solid > 0,
+            "the river cell lattice must contain sealed cells"
+        );
+
+        // Non-unit strides keep the same layout.
+        let origin = [RIVER.0 - 4, 56, RIVER.1 - 4];
+        let step = [2, 2, 2];
+        let count = [5, 6, 5];
+        let mut buf = vec![f32::NAN; count[0] * count[1] * count[2]];
+        df.fill(origin, step, count, seed, &mut buf);
+        let mut idx = 0;
+        for iz in 0..count[2] {
+            let z = origin[2] + iz as i32 * step[2];
+            for ix in 0..count[0] {
+                let x = origin[0] + ix as i32 * step[0];
+                for iy in 0..count[1] {
+                    let y = origin[1] + iy as i32 * step[1];
+                    assert_eq!(buf[idx], df.sample([x, y, z], seed), "({x},{y},{z})");
+                    idx += 1;
+                }
+            }
+        }
+
+        // Zero-sized volumes are a no-op.
+        df.fill(origin, step, [0, 5, 5], seed, &mut []);
+        df.fill(origin, step, [5, 0, 5], seed, &mut []);
+    }
+
+    #[test]
+    fn water_cave_buffer_is_open_before_water_update() {
+        for version in [
+            GenVersion::V0,
+            GenVersion::V1,
+            GenVersion::V1Dev,
+            GenVersion::V1DevR2,
+        ] {
+            let df = WaterCaveBuffer {
+                mode: Mode::Gameplay,
+                version,
+            };
+            assert_eq!(
+                df.sample([RIVER.0, 60, RIVER.1], 42),
+                WATER_CAVE_BUFFER_OPEN,
+                "{version:?}"
+            );
+            let mut buf = [f32::NAN; 12];
+            df.fill([RIVER.0, 58, RIVER.1], [1, 1, 1], [1, 12, 1], 42, &mut buf);
+            assert!(
+                buf.iter().all(|v| *v == WATER_CAVE_BUFFER_OPEN),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn water_cave_buffer_cache_is_keyed_by_mode() {
+        let seed = 42_i64;
+        let gp = Generator::new(seed, Mode::Gameplay, GenVersion::V1DevW).unwrap();
+        let sc = Generator::new(seed, Mode::Scientific, GenVersion::V1DevW).unwrap();
+        let a = cached_water_cave_band(&gp, seed, RIVER.0, RIVER.1, Mode::Gameplay);
+        let b = cached_water_cave_band(&sc, seed, RIVER.0, RIVER.1, Mode::Scientific);
+        assert_eq!(a, water_cave_band(&gp, RIVER.0, RIVER.1));
+        assert_eq!(b, water_cave_band(&sc, RIVER.0, RIVER.1));
+        let key = BandKey {
+            seed,
+            x: RIVER.0,
+            z: RIVER.1,
+            mode: mode_tag(Mode::Scientific),
+        };
+        let slot = band_hash(key) & (BAND_CACHE_SIZE - 1);
+        let stored = BAND_CACHE.with(|cache| cache.borrow()[slot].key);
+        assert_eq!(stored, Some(key));
+        // A cache hit repeats the stored band.
+        assert_eq!(
+            cached_water_cave_band(&sc, seed, RIVER.0, RIVER.1, Mode::Scientific),
+            b
+        );
+    }
+
+    #[test]
+    #[ignore = "timing diagnostic, run with --ignored --nocapture"]
+    fn bench_water_cave_buffer() {
+        let seed = 42_i64;
+        let mode = Mode::Gameplay;
+        let df = WaterCaveBuffer {
+            mode,
+            version: GenVersion::V1DevW,
+        };
+        // Warm the generator cache (generator_for) but not the band cache.
+        let g = Generator::new(seed, mode, GenVersion::V1DevW).unwrap();
+        let _ = g.water_column(f64::from(RIVER.0), f64::from(RIVER.1));
+        let run = |label: &str, origin: [i32; 3], step: [i32; 3], count: [usize; 3], n: usize| {
+            let total = count[0] * count[1] * count[2];
+            let mut buf = vec![0.0_f32; total];
+            // Clear the TLS band cache so every run starts cold.
+            BAND_CACHE.with(|cache| cache.borrow_mut().clear());
+            for i in 0..n {
+                let t0 = std::time::Instant::now();
+                df.fill(origin, step, count, seed, &mut buf);
+                let dt = t0.elapsed();
+                let solid = buf
+                    .iter()
+                    .filter(|v| **v == WATER_CAVE_BUFFER_SOLID)
+                    .count();
+                println!(
+                    "{label} run {i}: {:?} total ({} cells, {solid} solid) = {:.3} ms",
+                    dt,
+                    total,
+                    dt.as_secs_f64() * 1e3
+                );
+            }
+        };
+        // Horizon router lattice: 4x8x4 steps, 5x5 columns x 65 y cells per chunk.
+        let river_chunk = [-80, -64, 128];
+        run("river lattice", river_chunk, [4, 8, 4], [5, 65, 5], 2);
+        run(
+            "river lattice (warm)",
+            river_chunk,
+            [4, 8, 4],
+            [5, 65, 5],
+            1,
+        );
+        // One-block resolution over the whole river chunk (worst case).
+        run("river 1x1", river_chunk, [1, 1, 1], [16, 384, 16], 2);
+        // Far from water.
+        run("dry lattice", [1016, -64, 1016], [4, 8, 4], [5, 65, 5], 2);
+        run("dry 1x1", [1024, -64, 1024], [1, 1, 1], [16, 384, 16], 2);
     }
 
     #[test]

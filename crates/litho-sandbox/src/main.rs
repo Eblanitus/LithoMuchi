@@ -671,8 +671,9 @@ fn explain_column(generator: &Generator, x: f64, z: f64) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if let Some(hit) = water.channels.nearest {
         println!(
-            "  русло: расстояние {:.3} L, core {:.3} L, глубина {:.2}, зеркало T145 {:.1}, уровень R2 {:?}, along {:.3}",
-            hit.distance_l, hit.core_l, hit.depth_blocks, hit.mirror_y, hit.level_blocks, hit.along
+            "  русло: расстояние {:.3} L, core {:.3} L, глубина {:.2}, зеркало T145 {:.1}, уровень R2 {:?}, along {:.3}, класс={:?}, поток={:?}, gp={:.2}, near_step={}",
+            hit.distance_l, hit.core_l, hit.depth_blocks, hit.mirror_y, hit.level_blocks, hit.along,
+            hit.valley_class, hit.flow_class, hit.gp, hit.near_step
         );
     }
     if let Some(hit) = water.lakes.water_hit {
