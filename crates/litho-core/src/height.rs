@@ -1032,7 +1032,14 @@ pub fn with_water_w_at_guarded(
             }
         });
     let calm_d = d_wet_min.min(lake_edge.unwrap_or(f64::INFINITY));
-    let calm = if calm_d <= 0.0 || water.water > 0.0 {
+    let dry_basin_near = params.version.is_water_update()
+        && water.lakes.shore_hit.or(water.lakes.water_hit)
+            .is_some_and(|hit| hit.kind == crate::lake::LakeKind::DryBasin);
+    // ВО8: в v1-dev-w сухие котловины (DryBasin) не проходят через маску calm/gate,
+    // чтобы срезка углов и варпинг контура давала неровный край, а не сглаживала рельеф.
+    let calm = if dry_basin_near {
+        1.0
+    } else if calm_d <= 0.0 || water.water > 0.0 {
         0.0
     } else if calm_d.is_finite() {
         smoothstep(w.calm_blocks[0], w.calm_blocks[1], calm_d)
@@ -1043,7 +1050,9 @@ pub fn with_water_w_at_guarded(
     // `gate` — по краю всей поймы (`d_floor_min`): микробугры не рвут дно
     // и берег даже там, где `calm` уже вернулся к 1.0.
     let gate_d = d_floor_min.min(lake_edge.unwrap_or(f64::INFINITY));
-    let gate = if gate_d.is_finite() {
+    let gate = if dry_basin_near {
+        1.0
+    } else if gate_d.is_finite() {
         smoothstep(gate_lo, gate_hi, gate_d)
     } else {
         1.0

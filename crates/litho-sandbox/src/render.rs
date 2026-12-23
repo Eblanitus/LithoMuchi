@@ -32,7 +32,7 @@ pub const CLIMATE_LAYERS: [&str; 10] = [
     "hydrology",
 ];
 
-pub const LAYERS: [&str; 25] = [
+pub const LAYERS: [&str; 26] = [
     "noise",
     "warp",
     "plates",
@@ -56,6 +56,7 @@ pub const LAYERS: [&str; 25] = [
     "channels",
     "lakes",
     "hydrology",
+    "water-map",
     "lava",
     "spawn",
 ];
@@ -162,17 +163,20 @@ pub fn render_layer_with_height(
     if layer == "vanilla-height" && height.is_none() {
         return Err("vanilla-height требует --game-data или --synthetic-height".into());
     }
-    if matches!(layer, "channels" | "lakes" | "hydrology" | "relief")
+    if matches!(layer, "channels" | "lakes" | "hydrology" | "relief" | "water-map")
         && !opts.version.is_water_relief_dev()
     {
         return Err(
-            "channels/lakes/hydrology/relief — диагностика T112–T120 только для --version v1-dev"
+            "channels/lakes/hydrology/relief/water-map — диагностика только для --version v1-dev*"
                 .into(),
         );
     }
     let generator = crate::tune::generator(opts.seed, opts.mode, opts.version)?;
     let params: &Params = generator.params();
     let effective = options_for_layer(opts, layer);
+    if layer == "water-map" {
+        return Ok(render_water_map(&generator, &effective));
+    }
     let noise_seed = subseed(generator.seed(), SALT_NOISE_DETAIL);
     let mut image = RgbImage::new(opts.size, opts.size);
 
@@ -348,6 +352,78 @@ pub fn render_layer_with_height(
         }
     }
     Ok(image)
+}
+
+/// Карта реальной воды и рельефа по `Generator::water_column`:
+/// показывает фактическую поверхность блоков (с теневой отмывкой склонов)
+/// и реальную воду в руслах, водопадах, озёрах и океане без раздутия долины.
+fn render_water_map(generator: &Generator, effective: &RenderOptions) -> RgbImage {
+    use litho_core::hydrology::SurfaceKind;
+    use litho_core::water_profile::FlowClass;
+
+    let size = effective.size;
+    let total = size * size;
+    let mut cols = Vec::with_capacity(total);
+    for py in 0..size {
+        for px in 0..size {
+            let (x, z) = effective.block_at_pixel(px, py);
+            cols.push(generator.water_column(x, z));
+        }
+    }
+
+    let shade_scale = (2.0 * effective.bpp).max(1.0);
+    let mut image = RgbImage::new(size, size);
+    for py in 0..size {
+        let up = py.saturating_sub(1);
+        let dn = (py + 1).min(size - 1);
+        for px in 0..size {
+            let lt = px.saturating_sub(1);
+            let rt = (px + 1).min(size - 1);
+            let col = cols[py * size + px];
+            let has_water = col.has_water() || col.has_sea_river();
+            let rgb = if has_water {
+                let depth = (col.level - col.bed).clamp(1, 10) as f64;
+                let depth_t = ((depth - 1.0) / 9.0).clamp(0.0, 1.0);
+                match col.kind {
+                    SurfaceKind::River => match col.flow {
+                        FlowClass::FallTop | FlowClass::Plunge => [118, 214, 255],
+                        FlowClass::Rapid => palette::mix([56, 174, 248], [32, 134, 224], depth_t),
+                        _ => palette::mix([34, 132, 232], [18, 86, 186], depth_t),
+                    },
+                    SurfaceKind::Swamp => [58, 128, 118],
+                    _ => palette::mix([36, 114, 208], [20, 74, 158], depth_t),
+                }
+            } else if col.surface < 63 {
+                let t = ((f64::from(col.surface) - 30.0) / 33.0).clamp(0.0, 1.0);
+                palette::mix([12, 34, 78], [34, 92, 154], t)
+            } else {
+                let y = f64::from(col.surface);
+                let base = if y < 82.0 {
+                    palette::mix([94, 144, 80], [132, 160, 88], (y - 63.0) / 19.0)
+                } else if y < 118.0 {
+                    palette::mix([132, 160, 88], [166, 150, 106], (y - 82.0) / 36.0)
+                } else if y < 165.0 {
+                    palette::mix([166, 150, 106], [134, 122, 114], (y - 118.0) / 47.0)
+                } else if y < 220.0 {
+                    palette::mix([134, 122, 114], [234, 238, 244], (y - 165.0) / 55.0)
+                } else {
+                    [242, 246, 250]
+                };
+                let dx = f64::from(cols[py * size + rt].surface - cols[py * size + lt].surface)
+                    / shade_scale;
+                let dz = f64::from(cols[dn * size + px].surface - cols[up * size + px].surface)
+                    / shade_scale;
+                let shade = (1.0 - 0.34 * (dx + dz)).clamp(0.60, 1.24);
+                [
+                    (f64::from(base[0]) * shade).clamp(0.0, 255.0) as u8,
+                    (f64::from(base[1]) * shade).clamp(0.0, 255.0) as u8,
+                    (f64::from(base[2]) * shade).clamp(0.0, 255.0) as u8,
+                ]
+            };
+            image.set(px, py, rgb);
+        }
+    }
+    image
 }
 
 /// Цвет плиты с наложенным цветом границы. В режиме `boundaries_only` фон

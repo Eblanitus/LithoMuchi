@@ -308,6 +308,12 @@ impl FeatureType for WaterFeature {
                     if is_open_ocean(context, &palette, nx, nz) {
                         continue;
                     }
+                    // Safeguard: if the adjacent column already has water at Y=SEA_LEVEL
+                    // (e.g., real river mouth or ocean junction), don't build a clay dam -
+                    // let them connect directly.
+                    if context.block([nx, SEA_LEVEL, nz]).is_some_and(|b| b == palette.water) {
+                        continue;
+                    }
                     // Реальное положение сухого соседа: первый твёрдый блок
                     // сверху вниз от `top` (до `min_y.max(lowest - 8)`).
                     let solid_y = dry_neighbor_surface(context, nx, nz, top, lowest, min_y);

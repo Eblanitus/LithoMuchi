@@ -5,6 +5,8 @@
 //! `litospherity:water_cave_buffer`, the `litospherity:water` feature type
 //! (I-3 `#21364`), plus the `/litospherity` informational server command.
 
+pub mod canyon;
+pub mod cave;
 pub mod density;
 pub mod flora;
 pub mod json;
@@ -43,6 +45,30 @@ impl Hooks for LitospherityMod {
         registrar.register_density_function_type("field", FieldDensityType);
         registrar.register_density_function_type("lava_aquifer", LavaAquiferDensityType);
         registrar.register_density_function_type("water_cave_buffer", WaterCaveBufferType);
+        let canyon = canyon::CanyonFeature::resolve(|id| registrar.block_key(id));
+        registrar.register_feature_type(canyon::FEATURE_NAME, canyon::config_fields(), canyon);
+        registrar
+            .declare_biome_modifier(
+                "remove_vanilla_canyon",
+                canyon::remove_vanilla_canyon_modifier(),
+            )
+            .expect("litospherity:remove_vanilla_canyon biome modifier");
+        registrar
+            .declare_biome_modifier("canyon", canyon::biome_modifier())
+            .expect("litospherity:canyon biome modifier");
+
+        let cave = cave::CaveFeature::resolve(|id| registrar.block_key(id));
+        registrar.register_feature_type(cave::FEATURE_NAME, cave::config_fields(), cave);
+        registrar
+            .declare_biome_modifier(
+                "remove_vanilla_caves",
+                cave::remove_vanilla_caves_modifier(),
+            )
+            .expect("litospherity:remove_vanilla_caves biome modifier");
+        registrar
+            .declare_biome_modifier("cave", cave::biome_modifier())
+            .expect("litospherity:cave biome modifier");
+
         let feature = water::WaterFeature::resolve(|id| registrar.block_key(id));
         registrar.register_feature_type(water::FEATURE_NAME, water::config_fields(), feature);
         registrar

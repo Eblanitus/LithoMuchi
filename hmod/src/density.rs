@@ -286,6 +286,15 @@ pub const WATER_CAVE_BUFFER_DEPTH: i32 = 6;
 /// neighbours widen the shell up to the mirror (`level - 1`).
 pub const WATER_CAVE_BUFFER_RADIUS: i32 = 3;
 
+/// All rivers (water level `>= 63`) get the widened, gently sloping
+/// cave ceiling out to [`WATER_CAVE_BUFFER_RIVER_RADIUS`] blocks from the
+/// bank, so vanilla flooded caves cannot leave a thin 3–4 block dam between
+/// the river and the cave.
+pub const WATER_CAVE_BUFFER_RIVER_LEVEL_MIN: i32 = 63;
+
+/// Horizontal reach (Euclidean, blocks) of the widened river buffer.
+pub const WATER_CAVE_BUFFER_RIVER_RADIUS: i32 = 44;
+
 /// A dry column only searches neighbours when `calm` is below this gate.
 ///
 /// A dry column within [`WATER_CAVE_BUFFER_RADIUS`] blocks of a wet column has
@@ -318,8 +327,41 @@ impl BandEntry {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoarseRiverKey {
+    seed: i64,
+    gx: i32,
+    gz: i32,
+    mode: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NearestRiverInfo {
+    rx: i32,
+    rz: i32,
+    bed: i32,
+    depth: i32,
+    bank_radius: f64,
+    level: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoarseRiverEntry {
+    key: Option<CoarseRiverKey>,
+    info: Option<NearestRiverInfo>,
+}
+
+impl CoarseRiverEntry {
+    const EMPTY: Self = Self {
+        key: None,
+        info: None,
+    };
+}
+
 thread_local! {
     static BAND_CACHE: std::cell::RefCell<Vec<BandEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PHASE2_CACHE: std::cell::RefCell<Vec<CoarseRiverEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -341,6 +383,16 @@ fn band_hash(key: BandKey) -> usize {
     (h ^ (h >> 33)) as usize
 }
 
+#[inline]
+fn coarse_hash(key: CoarseRiverKey) -> usize {
+    band_hash(BandKey {
+        seed: key.seed,
+        x: key.gx,
+        z: key.gz,
+        mode: key.mode,
+    })
+}
+
 /// A column the water feature fills: above the sea, or the sea-mouth river
 /// (level 63, river only), mirroring `hmod/src/water.rs`.
 #[inline]
@@ -350,52 +402,292 @@ fn is_wet_column(column: &WaterColumn) -> bool {
             || (column.level == crate::water::SEA_LEVEL && column.kind == SurfaceKind::River))
 }
 
+/// Logarithmic stone shell thickness below a water bed of depth `d` blocks.
+#[inline]
+pub(crate) fn shell_depth_for_water_depth(water_depth: i32) -> i32 {
+    let d = f64::from(water_depth.max(0));
+    (3.0 + 8.5 * (1.0 + 0.5 * d).ln()).round() as i32
+}
+
 /// Inclusive Y band `(lo, hi)` sealed to solid for `(x, z)`, or `None` when
 /// the column is not part of the shell.
-fn water_cave_band(generator: &litho_core::Generator, x: i32, z: i32) -> Option<(i32, i32)> {
-    let own = generator.water_column(f64::from(x), f64::from(z));
-    if is_wet_column(&own) {
-        if own.bed == WaterColumn::NONE {
-            return None;
+#[inline]
+fn river_shell_depth(col: &WaterColumn) -> i32 {
+    shell_depth_for_water_depth(col.level.saturating_sub(col.bed))
+}
+
+#[inline]
+fn river_bank_radius(width: f64) -> f64 {
+    (18.0 * (1.0 + 0.25 * width.max(1.0)).ln())
+        .clamp(8.0, f64::from(WATER_CAVE_BUFFER_RIVER_RADIUS))
+}
+
+#[inline]
+fn is_submerged_sea_column(col: &WaterColumn) -> bool {
+    col.surface != WaterColumn::NONE && col.surface < crate::water::SEA_LEVEL
+}
+
+const VANILLA_WATER_SHIELD_MIN_Y: i32 = crate::water::SEA_LEVEL - 8;
+const VANILLA_WATER_SHIELD_MAX_Y: i32 = crate::water::SEA_LEVEL + 1;
+
+#[inline]
+fn in_vanilla_water_shield_y(y: i32) -> bool {
+    (VANILLA_WATER_SHIELD_MIN_Y..=VANILLA_WATER_SHIELD_MAX_Y).contains(&y)
+}
+
+/// Checks if a dry column at (x, z) is within the river bank radius (`info.bank_radius`,
+/// the same width-scaled formula as the cave buffer) of a river with level > SEA_LEVEL,
+/// and thus should be sealed in the shallow surface band (Y = 55..=64) to prevent vanilla Y=63 water.
+fn is_dry_column_near_river(
+    generator: &litho_core::Generator,
+    seed: i64,
+    x: i32,
+    z: i32,
+    mode: Mode,
+) -> bool {
+    // Fast O(1) check against the 8x8 coarse nearest-river cache first so dry chunks
+    // far from rivers never pay for extra `water_column` calls.
+    let Some(info) = cached_nearest_river(generator, seed, x, z, mode) else {
+        return false;
+    };
+    if info.level <= crate::water::SEA_LEVEL {
+        return false;
+    }
+    let dx = f64::from(x.saturating_sub(info.rx));
+    let dz = f64::from(z.saturating_sub(info.rz));
+    if dx.hypot(dz) > info.bank_radius {
+        return false;
+    }
+    let column = generator.water_column(f64::from(x), f64::from(z));
+    !is_wet_column(&column) && !is_submerged_sea_column(&column)
+}
+
+#[inline]
+fn column_water_bed_and_depth(col: &WaterColumn) -> Option<(i32, i32)> {
+    if is_wet_column(col) && col.bed != WaterColumn::NONE {
+        return Some((col.bed, river_shell_depth(col)));
+    }
+    if is_submerged_sea_column(col) {
+        let bed = if col.bed != WaterColumn::NONE {
+            col.bed.min(col.surface)
+        } else {
+            col.surface
+        };
+        let water_depth = crate::water::SEA_LEVEL.saturating_sub(bed).max(1);
+        return Some((bed, shell_depth_for_water_depth(water_depth)));
+    }
+    None
+}
+
+pub(crate) fn estimate_river_width(g: &litho_core::Generator, rx: i32, rz: i32) -> f64 {
+    let (mut sx, mut sz) = (1_i32, 1_i32);
+    for dir in [-1_i32, 1] {
+        for k in 1..=8 {
+            let c = g.water_column(f64::from(rx + dir * k * 3), f64::from(rz));
+            if (is_wet_column(&c) || is_submerged_sea_column(&c)) && c.kind == SurfaceKind::River {
+                sx += 3;
+            } else {
+                break;
+            }
         }
-        return Some((own.bed.saturating_sub(WATER_CAVE_BUFFER_DEPTH - 1), own.bed));
+    }
+    for dir in [-1_i32, 1] {
+        for k in 1..=8 {
+            let c = g.water_column(f64::from(rx), f64::from(rz + dir * k * 3));
+            if (is_wet_column(&c) || is_submerged_sea_column(&c)) && c.kind == SurfaceKind::River {
+                sz += 3;
+            } else {
+                break;
+            }
+        }
+    }
+    f64::from(sx.min(sz))
+}
+
+fn scan_nearest_river(
+    generator: &litho_core::Generator,
+    cx: i32,
+    cz: i32,
+) -> Option<NearestRiverInfo> {
+    let mut nearest_dist2 = i32::MAX;
+    let mut nearest_bed = i32::MIN;
+    let mut nearest_depth = WATER_CAVE_BUFFER_DEPTH;
+    let mut nearest_pos = (cx, cz);
+    // Search slightly beyond max bank radius (44 + 4) so coarse 8x8 cell corners
+    // never miss a river within bank_radius.
+    let search_radius = WATER_CAVE_BUFFER_RIVER_RADIUS + 4;
+    let step: i32 = 8;
+    for dz in (-search_radius..=search_radius).step_by(step as usize) {
+        for dx in (-search_radius..=search_radius).step_by(step as usize) {
+            let dist2 = dx * dx + dz * dz;
+            if dist2 > search_radius * search_radius {
+                continue;
+            }
+            let (Some(nx), Some(nz)) = (cx.checked_add(dx), cz.checked_add(dz)) else {
+                continue;
+            };
+            let neighbor = generator.water_column(f64::from(nx), f64::from(nz));
+            let Some((bed, depth)) = column_water_bed_and_depth(&neighbor) else {
+                continue;
+            };
+            let is_river = neighbor.kind == SurfaceKind::River
+                && (is_submerged_sea_column(&neighbor)
+                    || neighbor.level >= WATER_CAVE_BUFFER_RIVER_LEVEL_MIN);
+            if !is_river {
+                continue;
+            }
+            if dist2 < nearest_dist2 {
+                nearest_dist2 = dist2;
+                nearest_bed = bed;
+                nearest_depth = depth;
+                nearest_pos = (nx, nz);
+            }
+        }
+    }
+    if nearest_dist2 == i32::MAX {
+        return None;
+    }
+    let width = estimate_river_width(generator, nearest_pos.0, nearest_pos.1);
+    let river_col = generator.water_column(f64::from(nearest_pos.0), f64::from(nearest_pos.1));
+    Some(NearestRiverInfo {
+        rx: nearest_pos.0,
+        rz: nearest_pos.1,
+        bed: nearest_bed,
+        depth: nearest_depth,
+        bank_radius: river_bank_radius(width),
+        level: river_col.level,
+    })
+}
+
+fn cached_nearest_river(
+    generator: &litho_core::Generator,
+    seed: i64,
+    x: i32,
+    z: i32,
+    mode: Mode,
+) -> Option<NearestRiverInfo> {
+    let gx = x >> 3;
+    let gz = z >> 3;
+    let key = CoarseRiverKey {
+        seed,
+        gx,
+        gz,
+        mode: mode_tag(mode),
+    };
+    let slot = coarse_hash(key) & (BAND_CACHE_SIZE - 1);
+    let cached = PHASE2_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .get(slot)
+            .filter(|entry| entry.key == Some(key))
+            .map(|entry| entry.info)
+    });
+    if let Some(info) = cached {
+        return info;
+    }
+    let cx = (gx << 3).wrapping_add(4);
+    let cz = (gz << 3).wrapping_add(4);
+    let info = scan_nearest_river(generator, cx, cz);
+    PHASE2_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(BAND_CACHE_SIZE, CoarseRiverEntry::EMPTY);
+        }
+        cache[slot] = CoarseRiverEntry {
+            key: Some(key),
+            info,
+        };
+    });
+    info
+}
+
+fn water_cave_band_with_phase2(
+    generator: &litho_core::Generator,
+    x: i32,
+    z: i32,
+    nearest_river: impl FnOnce() -> Option<NearestRiverInfo>,
+) -> Option<(i32, i32)> {
+    let own = generator.water_column(f64::from(x), f64::from(z));
+    if let Some((bed, depth)) = column_water_bed_and_depth(&own) {
+        return Some((bed.saturating_sub(depth - 1), bed));
     }
     // Dry column: the shell only exists beside water. `calm` is 1.0 far from
     // wet channels and lakes, so this cheap gate skips the neighbour search.
     let calm = generator.field_column(Field::Calm, f64::from(x), f64::from(z));
-    if calm.is_nan() || calm >= WATER_CAVE_BUFFER_CALM_GATE {
-        return None;
-    }
+    let run_p1 = !calm.is_nan() && calm < WATER_CAVE_BUFFER_CALM_GATE;
     let mut lo = i32::MAX;
     let mut hi = i32::MIN;
-    for dz in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
-        for dx in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
-            if (dx == 0 && dz == 0)
-                || dx * dx + dz * dz > WATER_CAVE_BUFFER_RADIUS * WATER_CAVE_BUFFER_RADIUS
-            {
-                continue;
+    // Phase 1: original narrow mirror shell (~3 blocks) over any wet neighbour.
+    // This keeps the bank behaviour right beside the river unchanged.
+    if run_p1 {
+        for dz in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+            for dx in -WATER_CAVE_BUFFER_RADIUS..=WATER_CAVE_BUFFER_RADIUS {
+                let dist2 = dx * dx + dz * dz;
+                if (dx == 0 && dz == 0)
+                    || dist2 > WATER_CAVE_BUFFER_RADIUS * WATER_CAVE_BUFFER_RADIUS
+                {
+                    continue;
+                }
+                let (Some(nx), Some(nz)) = (x.checked_add(dx), z.checked_add(dz)) else {
+                    continue;
+                };
+                let neighbor = generator.water_column(f64::from(nx), f64::from(nz));
+                let Some((bed, depth)) = column_water_bed_and_depth(&neighbor) else {
+                    continue;
+                };
+                let mirror = if is_wet_column(&neighbor) {
+                    neighbor.level.saturating_sub(1)
+                } else {
+                    crate::water::SEA_LEVEL.saturating_sub(1)
+                };
+                lo = lo.min(bed.saturating_sub(depth - 1));
+                hi = hi.max(mirror);
             }
-            let (Some(nx), Some(nz)) = (x.checked_add(dx), z.checked_add(dz)) else {
-                continue;
-            };
-            let neighbor = generator.water_column(f64::from(nx), f64::from(nz));
-            if !is_wet_column(&neighbor) || neighbor.bed == WaterColumn::NONE {
-                continue;
-            }
-            lo = lo.min(neighbor.bed.saturating_sub(WATER_CAVE_BUFFER_DEPTH - 1));
-            hi = hi.max(neighbor.level.saturating_sub(1));
         }
     }
+    if lo <= hi {
+        let top = if own.surface <= WATER_CAVE_BUFFER_RIVER_LEVEL_MIN + 9 {
+            own.surface
+        } else {
+            hi.min(own.surface)
+        };
+        return Some((lo, top));
+    }
+    if own.surface < WATER_CAVE_BUFFER_RIVER_LEVEL_MIN - 2
+        || own.surface > WATER_CAVE_BUFFER_RIVER_LEVEL_MIN + 9 + WATER_CAVE_BUFFER_RIVER_RADIUS
+    {
+        return None;
+    }
+    // Phase 2: extended reach (8..44 blocks, scaled logarithmically by river width)
+    // for all rivers, backed by an 8x8 coarse grid cache.
+    let info = nearest_river()?;
+    let dx = f64::from(x.saturating_sub(info.rx));
+    let dz = f64::from(z.saturating_sub(info.rz));
+    let d = dx.hypot(dz);
+    if d > info.bank_radius {
+        return None;
+    }
+    let hi = own.surface;
+    let full_shell_lo = info.bed.saturating_sub(info.depth - 1);
+    let span = (info.bank_radius - 4.0).max(1.0);
+    let t = ((d - 4.0) / span).clamp(0.0, 1.0);
+    let target = own.surface.max(full_shell_lo);
+    let t2 = t * t;
+    let raised = (full_shell_lo as f64 + (target as f64 - full_shell_lo as f64) * t2) as i32;
+    let lo = full_shell_lo.max(raised);
     if lo > hi {
         return None;
     }
-    let hi = hi.min(own.surface);
     (hi >= lo).then_some((lo, hi))
+}
+
+fn water_cave_band(generator: &litho_core::Generator, x: i32, z: i32) -> Option<(i32, i32)> {
+    water_cave_band_with_phase2(generator, x, z, || scan_nearest_river(generator, x, z))
 }
 
 /// Band with a thread-local direct-mapped 2D cache (mode is part of the key;
 /// the cache is only consulted for the water-update version).
-fn cached_water_cave_band(
+pub(crate) fn cached_water_cave_band(
     generator: &litho_core::Generator,
     seed: i64,
     x: i32,
@@ -419,7 +711,9 @@ fn cached_water_cave_band(
     if let Some(band) = cached {
         return band;
     }
-    let band = water_cave_band(generator, x, z);
+    let band = water_cave_band_with_phase2(generator, x, z, || {
+        cached_nearest_river(generator, seed, x, z, mode)
+    });
     BAND_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.is_empty() {
@@ -476,14 +770,34 @@ impl DensityFunction for WaterCaveBuffer {
         let Ok(generator) = generator_for(seed, self.version, self.mode) else {
             return WATER_CAVE_BUFFER_OPEN;
         };
+        let x = position[0];
+        let z = position[2];
+        let y = position[1];
+        
+        // Check the regular water cave band first
         let band = cached_water_cave_band(
             generator.as_ref(),
             seed,
-            position[0],
-            position[2],
+            x,
+            z,
             self.mode,
         );
-        Self::value_in_band(band, position[1])
+        let band_value = Self::value_in_band(band, y);
+        
+        // If band already returns SOLID, use it
+        if band_value == WATER_CAVE_BUFFER_SOLID {
+            return band_value;
+        }
+        
+        // Shield for dry columns near rivers: seal shallow band Y=55..=64
+        // to prevent vanilla Y=63 water from spawning without sealing down to bedrock
+        if in_vanilla_water_shield_y(y)
+            && is_dry_column_near_river(generator.as_ref(), seed, x, z, self.mode)
+        {
+            return WATER_CAVE_BUFFER_SOLID;
+        }
+        
+        WATER_CAVE_BUFFER_OPEN
     }
 
     fn fill(
@@ -512,6 +826,15 @@ impl DensityFunction for WaterCaveBuffer {
         }
         let generator = generator_for(seed, self.version, self.mode).ok();
 
+        let y_end = origin[1].wrapping_add(((count[1] - 1) as i32).wrapping_mul(step[1]));
+        let (y_lo, y_hi) = if origin[1] <= y_end {
+            (origin[1], y_end)
+        } else {
+            (y_end, origin[1])
+        };
+        let y_overlaps_shield =
+            y_hi >= VANILLA_WATER_SHIELD_MIN_Y && y_lo <= VANILLA_WATER_SHIELD_MAX_Y;
+
         // Buffer layout is strictly Y fastest, then X, then Z; the band is a 2D
         // property of the column, so it is resolved once per (x, z).
         let mut index = 0;
@@ -523,12 +846,39 @@ impl DensityFunction for WaterCaveBuffer {
                     cached_water_cave_band(generator, seed, bx, bz, self.mode)
                 });
                 let end = index + count[1];
+
+                // Check once per column if it needs the shallow vanilla water shield
+                let needs_shield = y_overlaps_shield
+                    && generator.as_deref().is_some_and(|g| {
+                        is_dry_column_near_river(g, seed, bx, bz, self.mode)
+                    });
+
                 match band {
-                    None => out[index..end].fill(WATER_CAVE_BUFFER_OPEN),
+                    None => {
+                        if needs_shield {
+                            for (iy, value) in out[index..end].iter_mut().enumerate() {
+                                let by = origin[1].wrapping_add((iy as i32).wrapping_mul(step[1]));
+                                *value = if in_vanilla_water_shield_y(by) {
+                                    WATER_CAVE_BUFFER_SOLID
+                                } else {
+                                    WATER_CAVE_BUFFER_OPEN
+                                };
+                            }
+                        } else {
+                            out[index..end].fill(WATER_CAVE_BUFFER_OPEN);
+                        }
+                    }
                     Some((lo, hi)) => {
                         for (iy, value) in out[index..end].iter_mut().enumerate() {
                             let by = origin[1].wrapping_add((iy as i32).wrapping_mul(step[1]));
-                            *value = Self::value_in_band(Some((lo, hi)), by);
+                            let band_value = Self::value_in_band(Some((lo, hi)), by);
+                            *value = if band_value == WATER_CAVE_BUFFER_SOLID {
+                                band_value
+                            } else if needs_shield && in_vanilla_water_shield_y(by) {
+                                WATER_CAVE_BUFFER_SOLID
+                            } else {
+                                WATER_CAVE_BUFFER_OPEN
+                            };
                         }
                     }
                 }
@@ -682,7 +1032,7 @@ mod tests {
         let c = g.water_column(f64::from(RIVER.0), f64::from(RIVER.1));
         assert!(is_wet_column(&c), "expected a wet river column, got {c:?}");
         let band = water_cave_band(&g, RIVER.0, RIVER.1).expect("wet column has a band");
-        assert_eq!(band, (c.bed - 5, c.bed));
+        assert_eq!(band, (c.bed - (river_shell_depth(&c) - 1), c.bed));
         assert_eq!(band.1, 64, "shell tops out on the bed, not the water");
         let df = WaterCaveBuffer {
             mode: Mode::Gameplay,
@@ -744,13 +1094,13 @@ mod tests {
                 }
                 let n = g.water_column(f64::from(x + dx), f64::from(z + dz));
                 if is_wet_column(&n) {
-                    lo = lo.min(n.bed - 5);
+                    lo = lo.min(n.bed - (river_shell_depth(&n) - 1));
                     hi = hi.max(n.level - 1);
                 }
             }
         }
         assert!(lo <= hi);
-        assert_eq!(band, (lo, hi.min(own.surface)));
+        let exp_hi = if own.surface <= WATER_CAVE_BUFFER_RIVER_LEVEL_MIN + 9 { own.surface } else { hi.min(own.surface) }; assert_eq!(band, (lo, exp_hi));
         assert!(band.1 <= own.surface, "must not seal air above the bank");
         assert!(
             band.1 >= 65 - 1,
@@ -764,17 +1114,77 @@ mod tests {
         for y in band.0..=band.1 {
             assert_eq!(df.sample([x, y, z], seed), WATER_CAVE_BUFFER_SOLID, "y={y}");
         }
-        assert_eq!(df.sample([x, band.0 - 1, z], seed), WATER_CAVE_BUFFER_OPEN);
+        // Below the band: with the vanilla water shield, dry columns within 10 blocks
+        // of rivers (level > SEA_LEVEL) are sealed down to Y=64 (SEA_LEVEL + 1).
+        // Since this column is a dry bank near the river, check if band.0 - 1 <= 64.
+        let below_band = band.0 - 1;
+        let expected_below = if in_vanilla_water_shield_y(below_band) {
+            WATER_CAVE_BUFFER_SOLID
+        } else {
+            WATER_CAVE_BUFFER_OPEN
+        };
+        assert_eq!(df.sample([x, below_band, z], seed), expected_below);
         assert_eq!(df.sample([x, band.1 + 1, z], seed), WATER_CAVE_BUFFER_OPEN);
 
         // A column far from any water (calm at the top of its ramp) has no band.
-        let (fx, fz) = (RIVER.0 + 64, RIVER.1 + 64);
+        let (fx, fz) = (RIVER.0 + 160, RIVER.1 + 160);
         assert!(
             g.field_column(Field::Calm, f64::from(fx), f64::from(fz))
                 >= WATER_CAVE_BUFFER_CALM_GATE
         );
         assert_eq!(water_cave_band(&g, fx, fz), None);
         assert_eq!(df.sample([fx, 64, fz], seed), WATER_CAVE_BUFFER_OPEN);
+    }
+
+    #[test]
+    fn vanilla_water_shield_at_known_river_point() {
+        // Test the specific point mentioned: seed 42, (3633, -6374) near river (3633, -6362)
+        // The dry column at (3633, -6374) is within 10 blocks of the river at (3633, -6362)
+        // and should be sealed down to Y=64 to prevent vanilla Y=63 water.
+        let seed = 42_i64;
+        let g = Generator::new(seed, Mode::Gameplay, GenVersion::V1DevW).unwrap();
+        
+        let river_x = 3633;
+        let river_z = -6362;
+        let dry_x = 3633;
+        let dry_z = -6374;
+        
+        // Verify the river column is our river (level > SEA_LEVEL, kind == River)
+        let river_col = g.water_column(f64::from(river_x), f64::from(river_z));
+        assert!(river_col.level > crate::water::SEA_LEVEL, "River should be above sea level");
+        assert_eq!(river_col.kind, SurfaceKind::River, "Should be a river");
+        
+        // Verify the dry column is dry
+        let dry_col = g.water_column(f64::from(dry_x), f64::from(dry_z));
+        assert!(!is_wet_column(&dry_col), "Dry column should not be wet");
+        assert!(!is_submerged_sea_column(&dry_col), "Dry column should not be submerged sea");
+        
+        let info = cached_nearest_river(&g, seed, dry_x, dry_z, Mode::Gameplay)
+            .expect("nearest river exists");
+        let dx = f64::from(dry_x.saturating_sub(info.rx));
+        let dz = f64::from(dry_z.saturating_sub(info.rz));
+        assert!(
+            dx.hypot(dz) <= info.bank_radius,
+            "Dry column should be within river bank radius"
+        );
+        
+        // Test the shield: at Y=64 and below, should be SOLID
+        let df = WaterCaveBuffer {
+            mode: Mode::Gameplay,
+            version: GenVersion::V1DevW,
+        };
+        
+        // At Y=64 (SEA_LEVEL + 1) - should be SOLID due to shield
+        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL + 1, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
+        
+        // At Y=63 (SEA_LEVEL) - should be SOLID due to shield
+        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
+        
+        // At Y=62 - should be SOLID due to shield
+        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL - 1, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
+        
+        // At Y=65 (above SEA_LEVEL + 1) - should be OPEN (no band, no shield above 64)
+        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL + 2, dry_z], seed), WATER_CAVE_BUFFER_OPEN);
     }
 
     #[test]

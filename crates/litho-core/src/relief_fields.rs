@@ -116,7 +116,10 @@ pub fn apply_with_pv(
     let sign_noise = weirdness_sign(point.x, point.z, seed, params);
     let sign = clamp(sign_noise * (1.0 - mountain_weight) + sign_bias, -1.0, 1.0);
     let w_relief = sign * magnitude;
-    let w_value = clamp(lerp(base.w, w_relief, land), -1.0, 1.0);
+    let mut w_value = clamp(lerp(base.w, w_relief, land), -1.0, 1.0);
+    if params.version.is_water_update() && w_value.abs() < 0.055 {
+        w_value = w_value.signum() * 0.055;
+    }
 
     // C: котловины ниже, нагорья выше; только суша, океанский сплайн не трогаем.
     let c_value = clamp(

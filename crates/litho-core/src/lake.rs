@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::channel::BASKET_L;
 use crate::drainage::{Depression, DepressionKind, DrainageNode, DrainageOutlet, RiverNetError};
 use crate::math::{Vec2, clamp, smoothstep};
+use crate::noise::warp2;
 use crate::params::Params;
 use crate::runoff::Runoff;
 
@@ -214,6 +215,7 @@ pub struct LakeNetwork {
     baskets: HashMap<Cell, Vec<usize>>,
     field_fade_l: f64,
     r1_max_level_km: f64,
+    water_update: bool,
 }
 
 impl LakeNetwork {
@@ -443,7 +445,7 @@ impl LakeNetwork {
             } else {
                 LakeKind::Lake
             };
-            let rings = contours(nodes, &mask, h)?;
+            let rings = contours(nodes, &mask, h, params.version.is_water_update())?;
             let points: Vec<Vec2> = rings.iter().flatten().copied().collect();
             let (Some(min_x), Some(max_x), Some(min_z), Some(max_z)) = (
                 points.iter().map(|p| p.x).reduce(f64::min),
@@ -503,9 +505,15 @@ impl LakeNetwork {
             field_fade_l: params.hydrology.field_fade_l,
             // R2 (Ф6-В1): предела нет — вода выше моря считается водой.
             r1_max_level_km: crate::hydrology::r1_max_level_km(params),
+            // ВО8: флаг v1-dev-w: применение срезки углов и варпинга при генерации поверхностей.
+            water_update: params.version.is_water_update(),
         };
         net.check()?;
         Ok(net)
+    }
+
+    pub fn water_update(&self) -> bool {
+        self.water_update
     }
 
     pub const fn plate_id(&self) -> u64 {
@@ -548,6 +556,21 @@ impl LakeNetwork {
             networks_considered: 1,
             ..LakeQuery::default()
         };
+        let mut point = point;
+        if self.water_update {
+            // ВО8: аккуратный 2D-варпинг координат запроса, чтобы расстояния
+            // до осевых стенок кольца котловины не были строго кратными сетке.
+            let shifted = warp2(
+                1u64,
+                2u64,
+                point,
+                12.0,
+                1.2,
+                2,
+                0.5,
+            );
+            point = point.add(shifted);
+        }
         let key = (
             (point.x / BASKET_L).floor() as i64,
             (point.z / BASKET_L).floor() as i64,
@@ -756,6 +779,7 @@ fn contours(
     nodes: &[DrainageNode],
     mask: &[bool],
     h: f64,
+    water_update: bool,
 ) -> Result<Vec<Vec<Vec2>>, RiverNetError> {
     let wet: BTreeSet<Cell> = nodes
         .iter()
@@ -849,9 +873,42 @@ fn contours(
             .iter()
             .map(|&(i, j)| Vec2::new(i as f64 * h, j as f64 * h))
             .collect();
-        rings.push(remove_collinear(ring));
+        let ring = remove_collinear(ring);
+        let ring = if water_update {
+            cut_chaikin_corners(&ring, h)
+        } else {
+            ring
+        };
+        rings.push(ring);
     }
     Ok(rings)
+}
+
+/// ВО8: срезка ортогональных 90° углов кольца котловины (1 итерация Чаикина).
+/// Угол (три вершины, две взаимно перпендикулярные оси) заменяется серединой
+/// диагонали между соседями: острые квадратные стыки скругляются, а
+/// замкнутость и ориентация кольца (внешнее/остров) сохраняются.
+fn cut_chaikin_corners(ring: &[Vec2], _h: f64) -> Vec<Vec2> {
+    let n = ring.len();
+    if n < 3 {
+        return ring.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let a = ring[(k + n - 1) % n];
+        let b = ring[k];
+        let c = ring[(k + 1) % n];
+        let ab = b.sub(a);
+        let bc = c.sub(b);
+        let right_angle = (ab.z.abs() < 1e-9 && bc.x.abs() < 1e-9)
+            || (ab.x.abs() < 1e-9 && bc.z.abs() < 1e-9);
+        if right_angle {
+            out.push(Vec2::new((a.x + c.x) * 0.5, (a.z + c.z) * 0.5));
+        } else {
+            out.push(b);
+        }
+    }
+    out
 }
 
 fn remove_collinear(ring: Vec<Vec2>) -> Vec<Vec2> {
@@ -1063,7 +1120,7 @@ mod tests {
                 mask.push(!(i == 1 && j == 1));
             }
         }
-        let rings = contours(&nodes, &mask, h).unwrap();
+        let rings = contours(&nodes, &mask, h, false).unwrap();
         assert_eq!(rings.len(), 2);
         let area: f64 = rings
             .iter()
