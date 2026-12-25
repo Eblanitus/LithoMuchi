@@ -8,16 +8,19 @@ use crate::math::{SQRT_2, Vec2, clamp, lerp};
 use crate::noise_tables::{DIRS, OCTAVES, ROT};
 
 /// Квинтическая сглаживающая функция `t³(t(6t − 15) + 10)`.
+#[inline(always)]
 fn quintic(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+#[inline(always)]
 fn gradient(seed: u64, i: i64, j: i64) -> [f64; 2] {
     let index = (hash3(seed, i, j, 0) & 255) as usize;
     DIRS[index]
 }
 
 /// Градиентный шум Перлина на плоскости. Значение обрезано до `[−1, 1]`.
+#[inline(always)]
 pub fn noise2(seed: u64, x: f64, z: f64) -> f64 {
     let x0 = x.floor();
     let z0 = z.floor();

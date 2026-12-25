@@ -53,8 +53,35 @@ use crate::water_profile::{BedMaterial, FlowClass, WaterBody};
 const COARSE_N: usize = 4;
 /// T160: кэш колонок для `field()` — игра спрашивает несколько полей в одной
 /// колонке. Ёмкость инфраструктурная, в хеш мира не входит; вытеснение меняет
-/// только скорость, не ответ.
-const COLUMN_CACHE_CAPACITY: usize = 4096;
+/// только скорость, не ответ. 16384 = 256 слотов на шард: 8–16 потоков чанков
+/// Horizon не вытесняют колонки друг друга.
+const COLUMN_CACHE_CAPACITY: usize = 16384;
+/// Прямой thread-local L1 поверх `column` (как `RAY_TILES` для решётки
+/// высот): Horizon зовёт 8–9 полей на одних и тех же `(x, z)`, и попадание
+/// L1 отдаёт `Arc` без единого `Mutex::lock()` и без хеша шарда. Ключ слота —
+/// уникальный `ray_field_id` генератора плюс биты координат, поэтому разные
+/// миры/параметры в одном процессе не путаются. Инфраструктура: на ответ
+/// не влияет.
+const COLUMN_L1_SLOTS: usize = 1024;
+type ColumnL1Slot = Option<(u64, i64, i64, Arc<FullSample>)>;
+thread_local! {
+    static COLUMN_L1: RefCell<Vec<ColumnL1Slot>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Быстрый индекс слота L1: mix64 от ключа, старшие биты (младшие уже
+/// используются `HashMap` шарда ниже по пути промаха).
+#[inline(always)]
+fn column_l1_slot(ray_field_id: u64, x_bits: i64, z_bits: i64) -> usize {
+    let mut h = ray_field_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (x_bits as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= (z_bits as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    // xorshift-финализатор, чтобы соседние координаты не выстраивались в ряд.
+    let h = h ^ (h >> 30);
+    let h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let h = h ^ (h >> 27);
+    ((h >> 32) as usize) & (COLUMN_L1_SLOTS - 1)
+}
 /// Д-098: ячейки лавы 64×64; ёмкость на ответ не влияет.
 const LAVA_CELL_CACHE_CAPACITY: usize = 4096;
 /// Д-059: кэш лучей влаги в узлах решётки быстрого пути. Узел — два десятка
@@ -152,9 +179,7 @@ type NeighborStrips = Vec<NeighborStrip>;
 const TOPO_PREFETCH_THREADS: usize = 8;
 
 fn worker_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    crate::internal_worker_threads()
 }
 
 type CoarseTiles = ShardedCache<(i64, i64), Arc<Nodes<COARSE_N>>>;
@@ -389,6 +414,9 @@ pub struct Generator {
     coarse: Arc<CoarseTiles>,
     /// T160: точная колонка `(x,z)` для повторных запросов полей.
     column: Arc<crate::cache::ShardedCache<(i64, i64), Arc<FullSample>>>,
+    /// Сухая поверхность `S` колонки для уровней воды (R2 §4): точки
+    /// контуров и берегов спрашиваются многократно. Кэш — инфраструктура.
+    dry_surface: Arc<crate::cache::ShardedCache<(i64, i64), Option<f64>>>,
     /// Д-059: лучи влаги в узлах решётки быстрого пути (только v1-dev).
     rays: Arc<crate::cache::ShardedCache<(i64, i64), Option<crate::climate::RayNode>>>,
     /// Д-059: счётчик посчитанных узлов, только для диагностики.
@@ -846,6 +874,10 @@ impl Generator {
                 shards,
                 COLUMN_CACHE_CAPACITY,
             )),
+            dry_surface: Arc::new(crate::cache::ShardedCache::new(
+                shards,
+                COLUMN_CACHE_CAPACITY,
+            )),
             rays: Arc::new(crate::cache::ShardedCache::new(shards, RAY_CACHE_CAPACITY)),
             ray_traces: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ray_field: Arc::new(ShardedCache::new(
@@ -1235,6 +1267,9 @@ impl Generator {
             return Err(RiverNetError::UnsupportedVersion(self.params.version));
         }
         self.drainage_topo.get_or_build(plate.id, || {
+            // Бюджет ThreadPermit занимают сами scope-фазы внутри `PlateTopo::
+            // build` (волны клеток, высоты узлов): ждущие на слоте плиты не
+            // держат бюджет, а конкурентные сборки делят его по фазам.
             PlateTopo::build(
                 plate,
                 self.seed,
@@ -1323,7 +1358,13 @@ impl Generator {
             .filter(|plate| !self.drainage_topo.is_ready(plate.id))
             .collect();
         let workers = worker_threads();
-        let threads = workers.min(TOPO_PREFETCH_THREADS).min(missing.len());
+        // Внешние потоки префетча берутся из общего бюджета ThreadPermit:
+        // сколько плат реально строятся одновременно, столько и доп. потоков
+        // (ждущие на слотах ничего не держат).
+        let permit = crate::acquire_worker_threads(
+            workers.min(TOPO_PREFETCH_THREADS).min(missing.len()),
+        );
+        let threads = permit.total_threads();
         // Потоки, оставшиеся свободными, делятся между топографиями.
         let inner = (workers / threads.max(1)).max(1);
         if threads >= 2 {
@@ -1412,7 +1453,9 @@ impl Generator {
                     })
             };
             let workers = worker_threads();
-            let threads = workers.min(TOPO_PREFETCH_THREADS).min(by_owner.len());
+            let permit =
+                crate::acquire_worker_threads(workers.min(TOPO_PREFETCH_THREADS).min(by_owner.len()));
+            let threads = permit.total_threads();
             let inner = (workers / threads.max(1)).max(1);
             let results: Vec<Result<NeighborStrip, RiverNetError>> = if threads >= 2 {
                 std::thread::scope(|scope| {
@@ -1420,6 +1463,7 @@ impl Generator {
                         .iter()
                         .map(|(neighbor, seeds)| {
                             scope.spawn(|| {
+                                // Фазы полосы сами берут свою долю бюджета.
                                 let escapes = PlateTopo::build_border_strip(
                                     neighbor,
                                     seeds,
@@ -1441,7 +1485,7 @@ impl Generator {
             } else {
                 by_owner
                     .iter()
-                    .map(|(neighbor, seeds)| {
+                    .map(move |(neighbor, seeds)| {
                         let escapes = PlateTopo::build_border_strip(
                             neighbor,
                             seeds,
@@ -1695,8 +1739,11 @@ impl Generator {
         // Верхний уровень считает соседей одновременно; вложенные вызовы —
         // по очереди, чтобы число потоков не росло с глубиной. Вклады
         // складываются в порядке id соседей, от потоков сумма не зависит.
+        // Соседи берутся из общего бюджета ThreadPermit.
+        let inflow_permit =
+            crate::acquire_worker_threads(if wanted.is_none() { sources.len() } else { 1 });
         let parts: Vec<Result<Vec<(usize, f64)>, RiverNetError>> =
-            if wanted.is_none() && sources.len() >= 2 && worker_threads() >= 2 {
+            if inflow_permit.total_threads() >= 2 {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = sources
                         .iter()
@@ -1713,6 +1760,7 @@ impl Generator {
                     .map(|(neighbor, topo)| contribution(neighbor, topo))
                     .collect()
             };
+        drop(inflow_permit);
         for part in parts {
             for (here, q) in part? {
                 inflow[here] += q;
@@ -1741,17 +1789,10 @@ impl Generator {
             })
             .map(|node| node.point)
             .collect();
-        let linked = std::thread::scope(|scope| {
-            if worker_threads() >= 2 && !warm_points.is_empty() {
-                scope.spawn(|| {
-                    // Ошибку, если она есть, вернёт сборка сети.
-                    let _ = crate::runoff::ClimateGrid::build(
-                        &warm_points,
-                        self.params.drainage.climate_step_l,
-                        |point| self.runoff_climate_at(point),
-                    );
-                });
-            }
+        // Прогрев климата — один доп. поток из общего бюджета; без свободных
+        // ядер grid считается лениво в сборке (как и раньше), а `scope` при
+        // пустом бюджете не создаётся вовсе.
+        let linked = if warm_points.is_empty() {
             let routing = self.drainage_routing(plate)?;
             crate::drainage::log_phase(timings, "этап-связь", t);
             let t = std::time::Instant::now();
@@ -1759,7 +1800,36 @@ impl Generator {
                 self.handoff_inflow(&routing, self.params.drainage.handoff_max_hops, None)?;
             crate::drainage::log_phase(timings, "этап-приток", t);
             Ok::<_, RiverNetError>((routing, inflow))
-        });
+        } else {
+            let permit = crate::acquire_worker_threads(2);
+            if permit.total_threads() >= 2 {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        // Ошибку, если она есть, вернёт сборка сети.
+                        let _ = crate::runoff::ClimateGrid::build(
+                            &warm_points,
+                            self.params.drainage.climate_step_l,
+                            |point| self.runoff_climate_at(point),
+                        );
+                    });
+                    let routing = self.drainage_routing(plate)?;
+                    crate::drainage::log_phase(timings, "этап-связь", t);
+                    let t = std::time::Instant::now();
+                    let inflow =
+                        self.handoff_inflow(&routing, self.params.drainage.handoff_max_hops, None)?;
+                    crate::drainage::log_phase(timings, "этап-приток", t);
+                    Ok::<_, RiverNetError>((routing, inflow))
+                })
+            } else {
+                let routing = self.drainage_routing(plate)?;
+                crate::drainage::log_phase(timings, "этап-связь", t);
+                let t = std::time::Instant::now();
+                let inflow =
+                    self.handoff_inflow(&routing, self.params.drainage.handoff_max_hops, None)?;
+                crate::drainage::log_phase(timings, "этап-приток", t);
+                Ok::<_, RiverNetError>((routing, inflow))
+            }
+        };
         let (routing, inflow) = linked?;
         t = std::time::Instant::now();
         let net = RiverNet::assemble(
@@ -2553,7 +2623,8 @@ impl Generator {
             }
             (index, bank, gp_max, center)
         };
-        let threads = worker_threads().min(sampled_indices.len() / 4);
+        let permit = crate::acquire_worker_threads(worker_threads().min(sampled_indices.len() / 4));
+        let threads = permit.total_threads();
         let station_results = if threads >= 2 {
             let chunk_size = sampled_indices.len().div_ceil(threads);
             std::thread::scope(|scope| {
@@ -4091,9 +4162,17 @@ impl Generator {
     /// берега русла считаются от неё, поэтому цикл «уровень → `S`» разорван
     /// флагом `apply_water = false`.
     pub fn dry_surface_at(&self, x: f64, z: f64) -> Result<Option<f64>, RiverNetError> {
-        Ok(self
+        // Кэш по битам координат (как у колонок): уровни воды спрашивают
+        // `S` одних и тех же точек контура и берегов по много раз. Кэш —
+        // инфраструктура, ответ чистая функция точки. Ошибка не кэшируется.
+        let key = (x.to_bits() as i64, z.to_bits() as i64);
+        if let Some(hit) = self.dry_surface.get(key) {
+            return Ok(hit);
+        }
+        let value = self
             .try_sample_with(x, z, SurfaceStage::Dry)?
-            .map(|full| full.world.height.surface_y))
+            .map(|full| full.world.height.surface_y);
+        Ok(self.dry_surface.get_or_insert(key, || value))
     }
 
     /// `apply_water = false` — колонка без выреза воды (сухая поверхность `S`).
@@ -4260,6 +4339,10 @@ impl Generator {
             RAY_CACHE_CAPACITY,
         ));
         self.column = Arc::new(crate::cache::ShardedCache::new(
+            self.params.lattice.cache_shards.max(1),
+            COLUMN_CACHE_CAPACITY,
+        ));
+        self.dry_surface = Arc::new(crate::cache::ShardedCache::new(
             self.params.lattice.cache_shards.max(1),
             COLUMN_CACHE_CAPACITY,
         ));
@@ -4467,14 +4550,51 @@ impl Generator {
     }
 
     fn cached_full(&self, x: f64, z: f64) -> Result<Option<Arc<FullSample>>, RiverNetError> {
-        let key = (x.to_bits() as i64, z.to_bits() as i64);
+        let (x_bits, z_bits) = (x.to_bits() as i64, z.to_bits() as i64);
+        let key = (x_bits, z_bits);
+        // L1: прямое отображение, без замков. `ray_field_id` изолирует миры.
+        let slot = column_l1_slot(self.ray_field_id, x_bits, z_bits);
+        let hit = COLUMN_L1.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() != COLUMN_L1_SLOTS {
+                cache.resize(COLUMN_L1_SLOTS, None);
+            }
+            match &cache[slot] {
+                Some((owner, sx, sz, full))
+                    if *owner == self.ray_field_id && *sx == x_bits && *sz == z_bits =>
+                {
+                    Some(Arc::clone(full))
+                }
+                _ => None,
+            }
+        });
+        if let Some(hit) = hit {
+            return Ok(Some(hit));
+        }
+        // Промах L1: сначала общий кэш колонок (как до L1), и только потом
+        // полное вычисление. Ничего не считаем до проверки кэшей.
         if let Some(hit) = self.column.get(key) {
+            COLUMN_L1.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() != COLUMN_L1_SLOTS {
+                    cache.resize(COLUMN_L1_SLOTS, None);
+                }
+                cache[slot] = Some((self.ray_field_id, x_bits, z_bits, Arc::clone(&hit)));
+            });
             return Ok(Some(hit));
         }
         let Some(full) = self.try_sample(x, z)? else {
             return Ok(None);
         };
-        Ok(Some(self.column.get_or_insert(key, || Arc::new(full))))
+        let full = self.column.get_or_insert(key, || Arc::new(full));
+        COLUMN_L1.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() != COLUMN_L1_SLOTS {
+                cache.resize(COLUMN_L1_SLOTS, None);
+            }
+            cache[slot] = Some((self.ray_field_id, x_bits, z_bits, Arc::clone(&full)));
+        });
+        Ok(Some(full))
     }
 
     /// Одно ванильное поле в блочных координатах: то, что зовёт мод (9.4).

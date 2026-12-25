@@ -5,10 +5,10 @@
   "mcmeta": "5f312935898c8f75f64d185b9874b129d0c67287",
   "libm_tag": "libm-v0.2.16",
   "libm_version": "0.2.16",
-  "hmod_game": "26.3",
-  "hmod_horizon": "7ec3f5b46c2cd06bff377e8080bffef3e7edff19",
-  "hmod_mixins": "e59da9094f0c2fdda6c627fe9eff22dec6a906f0",
-  "hmod_sdk": "sdk-7ec3f5b46c2cd06bff377e8080bffef3e7edff19",
+  "hmod_game": "26.4.1",
+  "hmod_horizon": "ee172b7b26ebc080a62d0914363e5e3c4de68c84",
+  "hmod_mixins": "4b21053b491513f3991272cca1898e39889de06c",
+  "hmod_sdk": "sdk-ee172b7b26ebc080a62d0914363e5e3c4de68c84",
   "hmod_rust": "1.99.1",
   "note": "Единственные рабочие закрепления. 5a64af9 — потомок e8cd0aa и 0d6b103, включает оба исправления transformer. hmod_* — пины нового .hmod (PLAN-HORIZON-PORT.md). Проверяется tools/check_horizon_pins.py."
 }

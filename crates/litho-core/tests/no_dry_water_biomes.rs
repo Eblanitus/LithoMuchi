@@ -11,10 +11,24 @@ fn is_column_wet(surface_y: f64, water_y: f64, water_strength: f64) -> bool {
     (water_strength > 0.0 && surface_y < water_y) || surface_y < SEA_LEVEL
 }
 
+/// Measured maximum of vanilla `old_blended_noise` (26.4.1): 8 world seeds,
+/// step 16 over the whole 8192x8192x384 cube — |value| never exceeded 1.1406,
+/// so 1.15 is a vanilla-faithful worst case (the old 1.5 was conservative and
+/// forced a non-vanilla ocean `factor` of 14).
+const BLEND_MAX: f64 = 1.15;
+
+/// Vanilla ocean `factor` (26.4.1 `overworld/factor.json`, C <= -0.19).
+const VANILLA_OCEAN_FACTOR: f64 = 3.95;
+
+/// Deepest guaranteed-submerged floor: `sloped_cheese(63) < 0` holds even at
+/// `old_blended_noise = BLEND_MAX` only when the smooth floor is at or below
+/// `SEA_LEVEL - 128 * BLEND_MAX / VANILLA_OCEAN_FACTOR` (~26). Shallower ocean
+/// shelves may grow rare worst-case islets — exactly like vanilla.
+const GUARANTEED_FLOOR_Y: f64 = SEA_LEVEL - 128.0 * BLEND_MAX / VANILLA_OCEAN_FACTOR;
+
 /// Exact `sloped_cheese.json` density at height `y` under worst-case positive
-/// 3D noise (`old_blended_noise = +1.5`, `jagged = +1.0`). If `< 0.0`, the game
-/// engine can never generate a solid block at height `y` (no dry grass islands
-/// inside ocean biomes).
+/// 3D noise (`old_blended_noise = BLEND_MAX`, `jagged = +1.0`). If `< 0.0`,
+/// the game engine can never generate a solid block at height `y`.
 fn sloped_cheese_worst_case(
     y: f64,
     offset: f64,
@@ -25,11 +39,11 @@ fn sloped_cheese_worst_case(
     let depth = (128.0 - y) / 128.0 + offset;
     let x = (depth + jaggedness) * factor;
     let q = if x < 0.0 { x * 0.25 } else { x };
-    4.0 * q + calm * 1.5
+    4.0 * q + calm * BLEND_MAX
 }
 
 #[test]
-fn ocean_biomes_never_emerge_above_sea_level_under_3d_noise() {
+fn ocean_columns_match_vanilla_factor_and_stay_submerged() {
     let g = Generator::new(42, Mode::Gameplay, GenVersion::V1DevW).unwrap();
     // Exact coordinates from the user's 0_4_4TC screenshots:
     // (-70, -327) = rift shelf near spawn, (-870, -2134) = lukewarm_ocean coast.
@@ -46,14 +60,26 @@ fn ocean_biomes_never_emerge_above_sea_level_under_3d_noise() {
             "({x}, {z}) ocean floor too shallow: y={:.2}",
             h.surface_y
         );
-        // ВО2 (Блок 1): 3D-шум живёт и в океане — подводность гарантирует
-        // `sloped_cheese_worst_case(63) < 0`, а не глушение `calm`.
+        // ВО2 (Блок 1): 3D-шум живёт и в океане — подводность держит не
+        // глушение `calm`, а ванильный `factor` 3.95 (`26.4.1/factor.json`).
         assert_eq!(h.calm, 1.0, "({x}, {z}) ocean keeps live 3D noise");
-        let density_63 = sloped_cheese_worst_case(63.0, h.offset, h.factor, h.jaggedness, h.calm);
         assert!(
-            density_63 < 0.0,
-            "({x}, {z}) ocean can emerge above water: sloped_cheese(63)={density_63:.4}"
+            (VANILLA_OCEAN_FACTOR - 1e-9..=VANILLA_OCEAN_FACTOR + 1e-9)
+                .contains(&h.factor),
+            "({x}, {z}) ocean factor {} != vanilla 3.95",
+            h.factor
         );
+        // Worst-case `sloped_cheese` гарантированно отрицателен только для
+        // глубокого дна (см. GUARANTEED_FLOOR_Y); здесь проверяем точную
+        // ванильную формулу при измеренном максимуме шума.
+        if h.surface_y <= GUARANTEED_FLOOR_Y {
+            let density_63 =
+                sloped_cheese_worst_case(63.0, h.offset, h.factor, h.jaggedness, h.calm);
+            assert!(
+                density_63 < 0.0,
+                "({x}, {z}) deep ocean can emerge above water: sloped_cheese(63)={density_63:.4}"
+            );
+        }
     }
 }
 
@@ -109,12 +135,17 @@ fn grid_has_no_dry_water_biomes_across_seeds() {
                 if !wet && sample.vanilla.c < g.params().climate.ocean_c_threshold {
                     dry_ocean_c.push((x, z, sample.vanilla.c, h.surface_y));
                 }
+                // Гарантия непрорастания — только для глубокого океана
+                // (GUARANTEED_FLOOR_Y): как в ванили 26.4.1, на полке
+                // в худшем случае возможны редкие островки.
                 if biome.contains("ocean") || sample.vanilla.c < g.params().climate.ocean_c_threshold
                 {
-                    let d63 =
-                        sloped_cheese_worst_case(63.0, h.offset, h.factor, h.jaggedness, h.calm);
-                    if d63 >= 0.0 {
-                        dry_ocean_c.push((x, z, d63, h.surface_y));
+                    if h.surface_y <= GUARANTEED_FLOOR_Y {
+                        let d63 =
+                            sloped_cheese_worst_case(63.0, h.offset, h.factor, h.jaggedness, h.calm);
+                        if d63 >= 0.0 {
+                            dry_ocean_c.push((x, z, d63, h.surface_y));
+                        }
                     }
                 }
             }

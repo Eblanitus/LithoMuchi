@@ -16,6 +16,88 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Лимит внутренних рабочих потоков ядра: `0` = авто (`available_parallelism`,
+/// прежнее поведение CLI/песочницы). Игра (Horizon) сама распараллеливает
+/// чанки по своим потокам, поэтому `.hmod` ставит `1`: без вложенных
+/// `std::thread::scope` из каждого рабочего потока нет 8×8 = 64 конкурирующих
+/// OS-потоков (thread oversubscription, 99% CPU). На ответ генератора не
+/// влияет: внутренняя параллельность только ускоряет чистые вычисления.
+static MAX_INTERNAL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Установить лимит внутренних потоков ядра (`0` — авто, все ядра).
+pub fn set_max_internal_threads(limit: usize) {
+    MAX_INTERNAL_THREADS.store(limit, Ordering::Relaxed);
+}
+
+/// Сколько потоков ядро может использовать для своих `thread::scope`.
+pub(crate) fn internal_worker_threads() -> usize {
+    let limit = MAX_INTERNAL_THREADS.load(Ordering::Relaxed);
+    if limit == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        limit
+    }
+}
+
+/// Сколько **дополнительных** OS-потоков ядро завело сверх текущих во всём
+/// процессе. Бюджет общий: когда несколько потоков игры строят разные плиты
+/// одновременно, каждый берёт свою долю, и суммарное число доп. потоков
+/// никогда не превышает бюджета (никаких 8×8 = 64–128 потоков).
+static ACTIVE_EXTRA_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII-разрешение на `extra` дополнительных потоков: пока живо, бюджет
+/// занят; `Drop` возвращает его.
+pub(crate) struct ThreadPermit {
+    extra: usize,
+}
+
+impl ThreadPermit {
+    /// Полное число потоков для `std::thread::scope`: текущий + доп.
+    /// `1` — выполнять цикл напрямую в текущем потоке, без спавна.
+    pub(crate) fn total_threads(&self) -> usize {
+        1 + self.extra
+    }
+}
+
+impl Drop for ThreadPermit {
+    fn drop(&mut self) {
+        if self.extra > 0 {
+            ACTIVE_EXTRA_THREADS.fetch_sub(self.extra, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Занять до `want` потоков из общего бюджета. Лок-фри (CAS): без ожидания,
+/// при пустом бюджете возвращает разрешение «только текущий поток».
+pub(crate) fn acquire_worker_threads(want: usize) -> ThreadPermit {
+    let want = want.max(1);
+    if want == 1 {
+        return ThreadPermit { extra: 0 };
+    }
+    let budget = internal_worker_threads().saturating_sub(1);
+    loop {
+        let active = ACTIVE_EXTRA_THREADS.load(Ordering::Acquire);
+        let avail = budget.saturating_sub(active);
+        let extra = (want - 1).min(avail);
+        if extra == 0 {
+            return ThreadPermit { extra: 0 };
+        }
+        match ACTIVE_EXTRA_THREADS.compare_exchange(
+            active,
+            active + extra,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return ThreadPermit { extra },
+            Err(_) => continue,
+        }
+    }
+}
+
 pub mod cache;
 pub mod channel;
 pub mod classify;

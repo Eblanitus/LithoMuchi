@@ -34,6 +34,23 @@ pub struct Plate {
 }
 
 impl Plate {
+    /// Нулевая плита-заполнитель для стекового массива `CellPlates`.
+    /// За границей `len` никогда не читается.
+    pub const EMPTY: Plate = Plate {
+        id: 0,
+        cell_i: 0,
+        cell_j: 0,
+        index: 0,
+        seed_pos: Vec2::new(0.0, 0.0),
+        center: Vec2::new(0.0, 0.0),
+        has_continent: false,
+        radius_l: 0.0,
+        aspect: 0.0,
+        axis: Vec2::new(0.0, 0.0),
+        velocity: Vec2::new(0.0, 0.0),
+        omega: 0.0,
+        age: 0.0,
+    };
     /// Скорость плиты в точке `q`: поступательная плюс вращение вокруг семени.
     /// Вращение нужно, чтобы тип границы менялся вдоль длинной границы.
     pub fn velocity_at(&self, q: Vec2) -> Vec2 {
@@ -118,6 +135,30 @@ pub fn warp_jacobian(point: Vec2, seed: u64, params: &Params) -> f64 {
     dx.x * dz.z - dx.z * dz.x
 }
 
+/// Семена плит одной ячейки на стеке: в ячейке не больше двух семян, поэтому
+/// окно плит (`window_seeds`) больше не платит по аллокации `Vec` на ячейку
+/// (тысячи мелких аллокаций при построении окна). Порядок и значения те же,
+/// что у `seeds_in_cell`.
+pub struct CellPlates {
+    items: [Plate; 2],
+    len: u8,
+}
+
+impl CellPlates {
+    /// Семена ячейки в порядке `seeds_in_cell`.
+    pub fn as_slice(&self) -> &[Plate] {
+        &self.items[..self.len as usize]
+    }
+}
+
+impl<'a> IntoIterator for &'a CellPlates {
+    type Item = &'a Plate;
+    type IntoIter = std::slice::Iter<'a, Plate>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Семена плит в одной ячейке сетки `G = 16 L`.
 ///
 /// Порядок случайных чисел (фиксирован, менять нельзя):
@@ -127,6 +168,12 @@ pub fn warp_jacobian(point: Vec2, seed: u64, params: &Params) -> f64 {
 /// вытянутость, возраст и ось эллипса; `velocity` даёт направление, модуль
 /// скорости и угловую скорость; `id` даёт идентификатор плиты.
 pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
+    seeds_in_cell_stack(seed, i, j, params).as_slice().to_vec()
+}
+
+/// Стековый вариант `seeds_in_cell` без аллокаций: тот же порядок случайных
+/// чисел и те же значения, что у публичной `Vec`-версии.
+pub fn seeds_in_cell_stack(seed: u64, i: i64, j: i64, params: &Params) -> CellPlates {
     let p = &params.plates;
     let g = p.cell_g_l;
     let mut rng = CellRng::from_hash(cell_hash(subseed(seed, SALT_PLATES_SEED), i, j, 0));
@@ -134,7 +181,10 @@ pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
     let even_cell = i.rem_euclid(2) == 0 && j.rem_euclid(2) == 0;
     let r_empty = rng.next_unit();
     if even_cell && r_empty < p.empty_probability {
-        return Vec::new();
+        return CellPlates {
+            items: [Plate::EMPTY, Plate::EMPTY],
+            len: 0,
+        };
     }
     let r_double = rng.next_unit();
     let wanted = if r_double < p.double_probability {
@@ -144,12 +194,13 @@ pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
     };
     let inset = p.inset_fraction;
 
-    let mut positions: Vec<Vec2> = Vec::with_capacity(2);
+    let mut positions = [Vec2::new(0.0, 0.0); 2];
+    let mut positions_len = 1;
     let first = Vec2::new(
         (i as f64 + rng.next_range(inset, 1.0 - inset)) * g,
         (j as f64 + rng.next_range(inset, 1.0 - inset)) * g,
     );
-    positions.push(first);
+    positions[0] = first;
     if wanted == 2 {
         let min_dist = p.min_seed_distance_fraction * g;
         let min_dist2 = min_dist * min_dist;
@@ -159,14 +210,16 @@ pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
                 (j as f64 + rng.next_range(inset, 1.0 - inset)) * g,
             );
             if candidate.dist2(first) >= min_dist2 {
-                positions.push(candidate);
+                positions[1] = candidate;
+                positions_len = 2;
                 break;
             }
         }
     }
 
-    let mut result = Vec::with_capacity(positions.len());
-    for (k, seed_pos) in positions.iter().enumerate() {
+    let mut items = [Plate::EMPTY, Plate::EMPTY];
+    let mut len = 0_u8;
+    for (k, seed_pos) in positions[..positions_len].iter().enumerate() {
         let k_i64 = k as i64;
         let mut props = CellRng::from_hash(cell_hash(
             subseed(seed, SALT_PLATES_PROPERTIES),
@@ -195,7 +248,7 @@ pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
         let velocity = dir_from_rng(&mut motion).scale(motion.next_range(p.speed_min, p.speed_max));
         let omega = motion.next_range(-p.omega_max, p.omega_max);
 
-        result.push(Plate {
+        items[len as usize] = Plate {
             id: cell_hash(subseed(seed, SALT_PLATES_ID), i, j, k_i64),
             cell_i: i,
             cell_j: j,
@@ -209,9 +262,10 @@ pub fn seeds_in_cell(seed: u64, i: i64, j: i64, params: &Params) -> Vec<Plate> {
             velocity,
             omega,
             age,
-        });
+        };
+        len += 1;
     }
-    result
+    CellPlates { items, len }
 }
 
 fn dir_from_rng(rng: &mut CellRng) -> Vec2 {
@@ -374,7 +428,8 @@ fn window_seeds(seed: u64, ci: i64, cj: i64, cells: i64, params: &Params) -> Vec
             let (Some(i), Some(j)) = (ci.checked_add(di), cj.checked_add(dj)) else {
                 continue;
             };
-            out.extend(seeds_in_cell(seed, i, j, params));
+            // Стековые семена: окно обходится без аллокации `Vec` на ячейку.
+            out.extend(seeds_in_cell_stack(seed, i, j, params).as_slice());
         }
     }
     out

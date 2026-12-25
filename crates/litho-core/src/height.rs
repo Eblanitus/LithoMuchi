@@ -184,16 +184,17 @@ pub fn sample_micro(
     y += h.e_gain_blocks_per_km * excess_km;
     let y = clamp(y, h.min_y, h.max_y);
     // ВО2 (Блок 1): 3D-шум живёт **везде** — на пляжах, утёсах и в океане.
+    // Физика ванильного `factor` (26.4.1, `overworld/factor.json`): чем выше
+    // factor, тем глаже рельеф; чем ниже — тем сильнее old_blended_noise
+    // даёт нависания/арки. В океане (C <= −0.19) ваниль держит factor 3.95
+    // (`sloped_cheese = 4·quarter_negative((depth+jagged)·factor) + base`).
     // Подводность в океане гарантирует `sloped_cheese`: при `coast = 0`
-    // `factor = 14`, `jaggedness = 0`, `calm = 1` и `surface_y <= 48`:
-    // depth = (48 − 63)/128 = −0.1171875, 4·(−0.1171875·14) + 1.5 = −0.14 < 0.
-    // Шкала ванили: factor ~0,6…6,3 (равнины ~5–6, горы ~1), jaggedness 0…1
-    // (0 вне холодных пиков). На первый тест пак их не переопределяет —
-    // ваниль посчитает сама из C/E/PV; таблица здесь для будущего возврата.
+    // `factor = 3.95`, `jaggedness = 0`, `calm = 1` и `surface_y <= 48`:
+    // depth = (48 − 63)/128 = −0.1171875, 4·(−0.1171875·3.95) + 1.5 = −0.35 < 0.
     let land_factor = clamp(by_erosion(e, &h.factor, &h.e_knots), 0.5, 6.5);
     let factor = if water_update {
-        // Как в ванили: у воды (глубже) шум крупнее, к суше сходит к таблице.
-        lerp(14.0, land_factor, coast)
+        // Как в ванили 26.4.1: океан — factor 3.95, к берегу плавно к таблице.
+        lerp(3.95, land_factor, coast)
     } else {
         land_factor
     };

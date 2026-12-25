@@ -629,15 +629,27 @@ fn find_arg(args: &[String], flag: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn run_hmod_resources(server_jar: &Path, out: &Path, version: GenVersion) -> Result<(), String> {
+fn run_hmod_resources(
+    server_jar: &Path,
+    out: &Path,
+    version: GenVersion,
+    no_water: bool,
+) -> Result<(), String> {
     let script = repo_dir().join("tools/hmod_resources.py");
     let python = if cfg!(windows) { "python" } else { "python3" };
-    let status = Command::new(python)
+    let mut command = Command::new(python);
+    command
         .arg(&script)
         .arg(server_jar)
         .arg(out)
         .arg("--version")
-        .arg(version.as_str())
+        .arg(version.as_str());
+    if no_water {
+        // Пауза водного обновления: чистый ванильный 3D-рельеф (без
+        // calm-обёрток и water_cave_buffer) и без воды/флоры в data/.
+        command.arg("--no-water");
+    }
+    let status = command
         .status()
         .map_err(|e| format!("не удалось запустить {python} {}: {e}", script.display()))?;
     if !status.success() {
@@ -646,6 +658,16 @@ fn run_hmod_resources(server_jar: &Path, out: &Path, version: GenVersion) -> Res
         ));
     }
     Ok(())
+}
+
+/// Водное обновление на паузе (`WATER_UPDATE_PAUSED` в `hmod/src/lib.rs`):
+/// тогда data/ генерируется без `water.json`/`water_flora.json` и
+/// `hmod-check --require-data` не должен их требовать.
+fn hmod_water_update_paused(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("src/lib.rs")) else {
+        return false;
+    };
+    text.contains("WATER_UPDATE_PAUSED: bool = true")
 }
 
 fn cmd_hmod(args: &[String]) -> Result<(), String> {
@@ -657,13 +679,14 @@ fn cmd_hmod(args: &[String]) -> Result<(), String> {
         Some(v) => GenVersion::parse(&v).ok_or_else(|| format!("неизвестная версия {v}"))?,
         None => GenVersion::V1DevW,
     };
+    let no_water = args.iter().any(|a| a == "--no-water");
     let core_dst = out.join("src/litho_core");
     let copied = copy_litho_core_for_hmod(&core_dst)?;
     let snapshot = collect_core_snapshot(&core_dst)?;
     let core_hash = fnv1a_tree_hash(&snapshot);
 
     if let Some(jar) = find_arg(args, "--server-jar")? {
-        run_hmod_resources(Path::new(&jar), &out, version)?;
+        run_hmod_resources(Path::new(&jar), &out, version, no_water)?;
     }
 
     cmd_hmod_check_dir(&out, false)?;
@@ -715,8 +738,11 @@ fn cmd_hmod_check_dir(dir: &Path, require_data: bool) -> Result<(), String> {
             }
         }
         // Вода (`litospherity:water`, I-3 `#21364`) входит в обычную сборку
-        // .hmod; строгий ресурсный режим требует её файлы данных.
-        if require_data {
+        // .hmod; строгий ресурсный режим требует её файлы данных. На паузе
+        // водного обновления (`WATER_UPDATE_PAUSED` в `hmod/src/lib.rs`,
+        // ресурсная генерация с `--no-water`) вода в data/ отсутствует
+        // по замыслу — не падаем.
+        if require_data && !hmod_water_update_paused(dir) {
             for rel in [
                 "data/litospherity/worldgen/feature/water.json",
                 "data/litospherity/worldgen/placed_feature/water.json",
@@ -770,8 +796,9 @@ fn usage() -> &'static str {
      pack  [--out ПАПКА]           v0 + v1-dev: 2 режима каждый, и smoke\n\
      bundle [--out ПАПКА]          бандл нативного мода из шаблонов mod/\n\
      bundle-check [--out ПАПКА]    жёсткая проверка бандла (используется в CI)\n\
-     hmod [--out ПАПКА] [--server-jar JAR] [--version V]\n\
+     hmod [--out ПАПКА] [--server-jar JAR] [--version V] [--no-water]\n\
                                    копия litho-core в hmod/src/litho_core и data/ из server.jar\n\
+                                   (--no-water: пауза водного обновления, чистый ванильный 3D-рельеф)\n\
      hmod-check [--out ПАПКА] [--require-data]\n\
                                    проверка копии litho-core, расширений src/ и изоляции data/\n\
      help                          эта справка\n"

@@ -66,11 +66,12 @@ fn w_levels_and_s0_are_sane() {
     }
 }
 
-/// ВО0-1 / Д-145: раздел `water` (§6.9) и три W-настройки уклона/меандров
+/// ВО0-1 / Д-145: раздел `water` (§6.9), три W-настройки уклона/меандров
 /// русел (`channels.meander_plain`, `channels.plain_slope_max`,
-/// `channels.delta_slope_max`, Д-145) — только у `v1-dev-w`. Прочие строки
-/// канонической записи у неё те же, что у R2, поэтому хеши старых версий
-/// остаются прежними (их пины проверяет CI и `params.rs`).
+/// `channels.delta_slope_max`, Д-145) и ванильная таблица `height.factor`
+/// (26.4.1, только W) — только у `v1-dev-w`. Прочие строки канонической
+/// записи у неё те же, что у R2, поэтому хеши старых версий остаются
+/// прежними (их пины проверяет CI и `params.rs`).
 #[test]
 fn water_section_is_w_only() {
     let strip = |text: &str| {
@@ -81,6 +82,7 @@ fn water_section_is_w_only() {
                     && !line.starts_with("channels.meander_plain=")
                     && !line.starts_with("channels.plain_slope_max=")
                     && !line.starts_with("channels.delta_slope_max=")
+                    && !line.starts_with("height.factor=")
             })
             .collect::<Vec<_>>()
             .join("\n")

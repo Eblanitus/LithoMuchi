@@ -25,6 +25,7 @@ pub fn fnv1a64(text: &str) -> u64 {
 
 /// SplitMix64: `z -> z + C` с последующим финальным микшером.
 /// Все умножения и сложения с переполнением по `u64`.
+#[inline(always)]
 pub fn splitmix64(z: u64) -> u64 {
     let z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -34,6 +35,7 @@ pub fn splitmix64(z: u64) -> u64 {
 
 /// Хэш ячейки `(a, b, c)` с подсидом `s`. Отрицательные индексы ячеек
 /// приводятся к `u64` побитово (`as`), как требуется в 7.1.
+#[inline(always)]
 pub fn hash3(s: u64, a: i64, b: i64, c: i64) -> u64 {
     let x0 = splitmix64(s ^ (a as u64).wrapping_mul(K1));
     let x1 = splitmix64(x0 ^ (b as u64).wrapping_mul(K2));
@@ -46,6 +48,7 @@ pub fn hash2(s: u64, a: i64, b: i64) -> u64 {
 }
 
 /// Равномерное число в `[0, 1)` из старших 53 бит хэша.
+#[inline(always)]
 pub fn unit(h: u64) -> f64 {
     (h >> 11) as f64 * TWO_POW_NEG_53
 }

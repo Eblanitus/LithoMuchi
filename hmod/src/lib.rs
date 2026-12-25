@@ -26,6 +26,18 @@ use crate::density::{
 /// Mod version matching `horizon-mod.toml`.
 pub const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Пауза водного обновления (v1-dev-w) до возвращения к ветке `wip/water-v2`.
+///
+/// При `true` мод регистрирует только плотностные функции `field`,
+/// `lava_aquifer`, `water_cave_buffer` и команду `/litospherity`, но НЕ
+/// регистрирует feature-типы и biome-модификаторы `remove_vanilla_canyon`,
+/// `canyon`, `remove_vanilla_caves`, `cave`, `water`, `water_flora` — игра
+/// использует 100% ванильные пещеры, каньоны, родники и диски и не вызывает
+/// `WaterFeature`/`CaveFeature`/`CanyonFeature`/`WaterFloraFeature` на
+/// каждом чанке. Для возврата к водному обновлению достаточно переключить
+/// константу в `false` (и генерировать ресурсы без `--no-water`).
+pub const WATER_UPDATE_PAUSED: bool = true;
+
 /// Diagnostic line returned by `/litospherity`.
 pub fn info_line() -> String {
     let gp = Params::defaults(DEFAULT_VERSION, Mode::Gameplay).params_hash();
@@ -42,9 +54,22 @@ struct LitospherityMod;
 #[mod_api::horizon_mod]
 impl Hooks for LitospherityMod {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        // 0 = авто-бюджет: ядро берёт доп. потоки из общего lock-free бюджета
+        // ThreadPermit (≤ числа ядер на весь процесс), поэтому 8–16 потоков
+        // чанков Horizon не создают 8×8 = 64–128 конкурирующих OS-потоков
+        // (99% CPU), а свободные ядра достаются строящейся плите. На ответ
+        // генератора не влияет: внутренняя параллельность только ускоряет
+        // чистые вычисления.
+        litho_core::set_max_internal_threads(0);
         registrar.register_density_function_type("field", FieldDensityType);
         registrar.register_density_function_type("lava_aquifer", LavaAquiferDensityType);
         registrar.register_density_function_type("water_cave_buffer", WaterCaveBufferType);
+        // Пауза водного обновления: во время паузы ванильные пещеры,
+        // каньоны, родники и диски остаются нетронутыми — без biome
+        // модификаторов `remove_vanilla_*` и наших feature-типов.
+        if WATER_UPDATE_PAUSED {
+            return;
+        }
         let canyon = canyon::CanyonFeature::resolve(|id| registrar.block_key(id));
         registrar.register_feature_type(canyon::FEATURE_NAME, canyon::config_fields(), canyon);
         registrar

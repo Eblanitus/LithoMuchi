@@ -149,7 +149,10 @@ impl DensityFunction for FieldDensity {
             (origin[2] >> 4).min(z_end >> 4),
             (origin[2] >> 4).max(z_end >> 4),
         );
-        if cx1.saturating_sub(cx0) <= 4 && cz1.saturating_sub(cz0) <= 4 {
+        if cx0 == cx1 && cz0 == cz1 {
+            // Обычный случай Horizon: латтис одного чанка.
+            record_density_chunk(seed, self.mode, cx0, cz0);
+        } else if cx1.saturating_sub(cx0) <= 4 && cz1.saturating_sub(cz0) <= 4 {
             for cz in cz0..=cz1 {
                 for cx in cx0..=cx1 {
                     record_density_chunk(seed, self.mode, cx, cz);
@@ -1386,5 +1389,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FNV-1a 64 по битам всех `f32` буфера — доказательство побитового
+    /// совпадения вывода генератора «до» и «после» оптимизаций.
+    fn fnv1a64_words(h: u64, words: &[f32]) -> u64 {
+        let mut h = h;
+        for w in words {
+            for b in w.to_bits().to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        h
+    }
+
+    /// Замер реальной нагрузки Horizon: сетка 8×8 = 64 чанков, 8 полей на
+    /// 4×8×4-латтисе (`step=[4,8,4]`, `count=[5,49,5]` gameplay /
+    /// `[5,65,5]` scientific), сид 42, `V1DevW`. Хеш всех выданных `f32`
+    /// не должен измениться ни на бит ни от одной оптимизации ядра.
+    #[test]
+    #[ignore = "timing diagnostic, run with --ignored --nocapture"]
+    fn bench_chunk_fields_mt() {
+        const FIELDS: [Field; 8] = [
+            Field::Continents,
+            Field::Erosion,
+            Field::Ridges,
+            Field::Pv,
+            Field::Temperature,
+            Field::Vegetation,
+            Field::Offset,
+            Field::Factor,
+        ];
+        const GRID: i32 = 8; // 8×8 чанков вокруг нуля
+        const STEP: [i32; 3] = [4, 8, 4];
+        const SEED: i64 = 42;
+        let dfs = |mode: Mode| {
+            FIELDS
+                .map(|field| FieldDensity {
+                    field,
+                    mode,
+                    version: GenVersion::V1DevW,
+                })
+        };
+
+        // Один чанк: 8 полей на латтисе чанка; возвращает FNV-хеш битов всех
+        // выданных значений (порядок полей и буфера фиксирован).
+        let chunk_hash = |mode: Mode, count_y: usize, cx: i32, cz: i32| -> u64 {
+            let count = [5, count_y, 5];
+            let total = 5 * count_y * 5;
+            let mut buf = vec![0.0_f32; total];
+            let mut h = 0xCBF2_9CE4_8422_2325_u64;
+            for df in dfs(mode) {
+                df.fill([cx * 16, -64, cz * 16], STEP, count, SEED, &mut buf);
+                h = fnv1a64_words(h, &buf);
+            }
+            h
+        };
+        let chunks: Vec<(i32, i32)> = (0..GRID)
+            .flat_map(|cz| (0..GRID).map(move |cx| (cx - GRID / 2, cz - GRID / 2)))
+            .collect();
+
+        // --- 1. Gameplay, 1 поток: холодный и тёплый прогон 64 чанков ---
+        let mut cold_ms = 0.0_f64;
+        let mut cold_hash = 0xCBF2_9CE4_8422_2325_u64;
+        for &(cx, cz) in &chunks {
+            let t = std::time::Instant::now();
+            let h = chunk_hash(Mode::Gameplay, 49, cx, cz);
+            cold_ms += t.elapsed().as_secs_f64() * 1e3;
+            cold_hash = (cold_hash ^ h).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        let t = std::time::Instant::now();
+        let mut warm_hash = 0xCBF2_9CE4_8422_2325_u64;
+        for &(cx, cz) in &chunks {
+            warm_hash = (warm_hash ^ chunk_hash(Mode::Gameplay, 49, cx, cz))
+                .wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        let warm_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        // --- 2/3. 8 потоков: 64 чанка распределены по 8 потокам разом ---
+        let mt = |mode: Mode, count_y: usize, chunks: &[(i32, i32)]| -> (f64, u64) {
+            const THREADS: usize = 8;
+            let t = std::time::Instant::now();
+            let results: Vec<Vec<(usize, u64)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|tid| {
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            let mut k = tid;
+                            while k < chunks.len() {
+                                let (cx, cz) = chunks[k];
+                                out.push((k, chunk_hash(mode, count_y, cx, cz)));
+                                k += THREADS;
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let mut hashes = vec![0_u64; chunks.len()];
+            for part in results {
+                for (k, h) in part {
+                    hashes[k] = h;
+                }
+            }
+            let mut h = 0xCBF2_9CE4_8422_2325_u64;
+            for chunk in hashes {
+                h = (h ^ chunk).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            (ms, h)
+        };
+
+        let (gp_mt_ms, gp_mt_hash) = mt(Mode::Gameplay, 49, &chunks);
+        let (sc_mt_ms, sc_mt_hash) = mt(Mode::Scientific, 65, &chunks);
+
+        let n = chunks.len() as f64;
+        println!("=== bench_chunk_fields_mt: {n} chunks, 8 fields, seed {SEED}, V1DevW ===");
+        println!(
+            "gameplay 1t cold : {cold_ms:9.1} ms total, {:7.3} ms/chunk, fnv1a={cold_hash:016x}",
+            cold_ms / n
+        );
+        println!(
+            "gameplay 1t warm : {warm_ms:9.1} ms total, {:7.3} ms/chunk, fnv1a={warm_hash:016x}",
+            warm_ms / n
+        );
+        println!(
+            "gameplay 8t      : {gp_mt_ms:9.1} ms total, {:7.3} ms/chunk, fnv1a={gp_mt_hash:016x}",
+            gp_mt_ms / n
+        );
+        println!(
+            "scientific 8t    : {sc_mt_ms:9.1} ms total, {:7.3} ms/chunk, fnv1a={sc_mt_hash:016x}",
+            sc_mt_ms / n
+        );
+        // Кэш не меняет ответ: холод, тепло и потоки обязаны совпасть побитово.
+        assert_eq!(cold_hash, warm_hash, "gameplay cold == warm");
+        assert_eq!(cold_hash, gp_mt_hash, "gameplay 1t == 8t");
     }
 }

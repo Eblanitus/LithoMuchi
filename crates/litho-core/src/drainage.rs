@@ -226,6 +226,11 @@ impl PlateTopo {
                 .collect()
         };
         let threads = threads.clamp(1, (cells.len() / TOPO_PARALLEL_MIN_CHUNK).max(1));
+        // Высоты узлов берут доп. потоки из общего бюджета ThreadPermit:
+        // конкурентные сборки плит делят его по фазам, ждущие ничего не
+        // держат. На ответ не влияет.
+        let permit = crate::acquire_worker_threads(threads);
+        let threads = permit.total_threads();
         let inputs: Vec<(Vec2, DrainageInput)> = if threads >= 2 {
             let size = cells.len().div_ceil(threads);
             std::thread::scope(|scope| {
@@ -374,6 +379,8 @@ impl PlateTopo {
                 break;
             }
             let workers = threads.clamp(1, (wave.len() / CELLS_PARALLEL_MIN_CHUNK).max(1));
+            let wave_permit = crate::acquire_worker_threads(workers);
+            let workers = wave_permit.total_threads();
             let samples: Vec<Option<PlateSample>> = if workers >= 2 {
                 let size = wave.len().div_ceil(workers);
                 std::thread::scope(|scope| {
@@ -411,6 +418,8 @@ impl PlateTopo {
                 .collect()
         };
         let workers = threads.clamp(1, (cells.len() / TOPO_PARALLEL_MIN_CHUNK).max(1));
+        let inputs_permit = crate::acquire_worker_threads(workers);
+        let workers = inputs_permit.total_threads();
         let inputs: Vec<DrainageInput> = if workers >= 2 {
             let size = cells.len().div_ceil(workers);
             std::thread::scope(|scope| {
@@ -1242,6 +1251,8 @@ fn collect_cells(
             }
         }
         let workers = threads.clamp(1, (wave.len() / CELLS_PARALLEL_MIN_CHUNK).max(1));
+        let wave_permit = crate::acquire_worker_threads(workers);
+        let workers = wave_permit.total_threads();
         let samples: Vec<Option<PlateSample>> = if workers >= 2 {
             let size = wave.len().div_ceil(workers);
             std::thread::scope(|scope| {
@@ -1618,7 +1629,8 @@ type Slot<T> = Arc<OnceLock<Result<Arc<T>, RiverNetError>>>;
 
 #[derive(Debug)]
 struct Shard<T> {
-    entries: HashMap<u64, (Slot<T>, u64)>,
+    // Ключи — id плит (`u64`): FxHash вместо SipHash, это инфраструктура.
+    entries: HashMap<u64, (Slot<T>, u64), std::hash::BuildHasherDefault<crate::cache::FxHasher>>,
     capacity: usize,
 }
 
@@ -1646,7 +1658,7 @@ impl<T> PlateCache<T> {
             shards: (0..shards)
                 .map(|_| {
                     Mutex::new(Shard {
-                        entries: HashMap::new(),
+                        entries: HashMap::default(),
                         capacity: per_shard,
                     })
                 })

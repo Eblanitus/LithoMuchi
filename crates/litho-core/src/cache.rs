@@ -6,8 +6,65 @@
 //! мог бы встать в тупик.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Mutex;
+
+/// Компактный некриптографический хешер (FxHash): один цикл на слово вместо
+/// SipHash. Кэш — инфраструктура, попадание/промах значения не меняют, поэтому
+/// качество хеша важно только для равномерности шардов, а не для ответа.
+#[derive(Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline(always)]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        // Побайтово, как FxHasher в rustc-hash: короткие ключи не выровнены.
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0_u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+/// Ключи шардов и HashMap: `BuildHasherDefault<FxHasher>` вместо SipHash.
+type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// Ёмкость кэша не влияет на значения полей, поэтому это инфраструктурная
 /// константа, а не число генератора в `Params` (9.5).
@@ -26,7 +83,7 @@ struct Slot<K, V> {
 }
 #[derive(Debug)]
 struct Shard<K, V> {
-    index: HashMap<K, usize>,
+    index: HashMap<K, usize, FxBuild>,
     slots: Vec<Slot<K, V>>,
     oldest: usize,
     newest: usize,
@@ -34,7 +91,7 @@ struct Shard<K, V> {
 impl<K: Eq + Hash + Clone, V: Clone> Shard<K, V> {
     fn new() -> Self {
         Self {
-            index: HashMap::new(),
+            index: HashMap::default(),
             slots: vec![],
             oldest: END,
             newest: END,
@@ -92,6 +149,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Shard<K, V> {
 #[derive(Debug)]
 pub struct ShardedCache<K, V> {
     shards: Vec<Mutex<Shard<K, V>>>,
+    shard_mask: usize,
     capacity: usize,
 }
 
@@ -101,7 +159,7 @@ where
     V: Clone,
 {
     pub fn new(shards: usize, capacity: usize) -> Self {
-        let shards = shards.max(1);
+        let shards = shards.max(1).next_power_of_two();
         let capacity = capacity.max(shards);
         let mut list = Vec::with_capacity(shards);
         for _ in 0..shards {
@@ -109,14 +167,17 @@ where
         }
         Self {
             shards: list,
+            shard_mask: shards - 1,
             capacity,
         }
     }
 
     fn shard_index(&self, key: &K) -> usize {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FxHasher::default();
         key.hash(&mut hasher);
-        (hasher.finish() as usize) % self.shards.len()
+        // Старшие биты выбирают шард: младшие биты того же хеша разносит
+        // HashMap внутри шарда, они не должны коррелировать.
+        ((hasher.finish() >> 32) as usize) & self.shard_mask
     }
 
     /// Чтение с обновлением LRU; промах не меняет содержимое кэша.

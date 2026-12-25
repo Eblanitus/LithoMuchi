@@ -46,6 +46,12 @@ def make_synthetic_server_jar(path: Path) -> None:
                         "chunk_surface_level": "minecraft:overworld/chunk_surface_level",
                         "final_density": "minecraft:overworld/final_density",
                     },
+                    "spawn_target": [
+                        {
+                            "minecraft:overworld/continents": [-0.11, 1.0],
+                            "minecraft:overworld/erosion": [-1.0, 1.0],
+                        }
+                    ],
                 }
             ),
         )
@@ -77,17 +83,48 @@ def make_synthetic_server_jar(path: Path) -> None:
             "data/minecraft/worldgen/density_function/overworld/base_3d_noise.json",
             json.dumps({"type": "minecraft:old_blended_noise"}),
         )
+        depth_gradient = {
+            "type": "minecraft:gradient",
+            "axis": "y",
+            "from_coordinate": -64,
+            "from_value": 1.5,
+            "to_coordinate": 320,
+            "to_value": -1.5,
+        }
+        upper_slide = {
+            "type": "minecraft:gradient",
+            "axis": "y",
+            "from_coordinate": 240,
+            "from_value": 1.0,
+            "to_coordinate": 256,
+            "to_value": 0.0,
+        }
         derived = {
-            "depth": {"type": "minecraft:add", "left": "minecraft:overworld/offset", "right": 0.0},
+            "depth": {
+                "type": "minecraft:add",
+                "left": depth_gradient,
+                "right": "minecraft:overworld/offset",
+            },
             "jaggedness": {
                 "type": "minecraft:add",
                 "left": "minecraft:overworld/continents",
                 "right": "minecraft:overworld/ridges_folded",
             },
             "preliminary_surface_level": {
-                "type": "minecraft:add",
-                "left": "minecraft:overworld/factor",
-                "right": "minecraft:overworld/offset",
+                "type": "minecraft:find_top_surface",
+                "cell_height": 8,
+                "density": {
+                    "type": "minecraft:add",
+                    "left": {"type": "minecraft:mul", "left": 4.0, "right": 0.0},
+                    "right": -0.703125,
+                },
+                "lower_bound": -64,
+                "upper_bound": {
+                    "type": "minecraft:clamp",
+                    "input": "minecraft:overworld/factor",
+                    "min": -40.0,
+                    "max": 320.0,
+                },
             },
             "chunk_surface_level": "minecraft:overworld/preliminary_surface_level",
             "sloped_cheese": {
@@ -97,8 +134,17 @@ def make_synthetic_server_jar(path: Path) -> None:
             },
             "final_density": {
                 "type": "minecraft:add",
-                "left": "minecraft:overworld/sloped_cheese",
-                "right": "minecraft:overworld/caves/noodle",
+                "left": {
+                    "type": "minecraft:lerp",
+                    "alpha": upper_slide,
+                    "first": -0.078125,
+                    "second": "minecraft:overworld/sloped_cheese",
+                },
+                "right": {
+                    "type": "minecraft:add",
+                    "left": depth_gradient,
+                    "right": "minecraft:overworld/caves/noodle",
+                },
             },
         }
         for name, body in derived.items():
@@ -233,8 +279,8 @@ class HmodResourcesTest(unittest.TestCase):
                     f"litospherity:{mode}/continents",
                 )
                 fd = json.loads((df_dir / "final_density.json").read_text(encoding="utf-8"))
-                self.assertEqual(fd["right"], "minecraft:overworld/caves/noodle")
-                self.assertEqual(fd["left"], f"litospherity:{mode}/sloped_cheese")
+                self.assertEqual(fd["right"]["right"], "minecraft:overworld/caves/noodle")
+                self.assertEqual(fd["left"]["second"], f"litospherity:{mode}/sloped_cheese")
 
                 ns = json.loads(
                     (out / f"data/litospherity/worldgen/noise_settings/{mode}.json").read_text(
@@ -323,6 +369,121 @@ class HmodResourcesTest(unittest.TestCase):
         for n in nodes:
             self.assertEqual(n["mode"], "gameplay")
             self.assertEqual(n["version"], "v1-dev-w")
+
+
+def find_gradients(node, out):
+    if isinstance(node, dict):
+        if node.get("type") == "minecraft:gradient" and node.get("axis") == "y":
+            out.append(
+                (
+                    node["from_coordinate"],
+                    node["to_coordinate"],
+                    node["from_value"],
+                    node["to_value"],
+                )
+            )
+        for v in node.values():
+            find_gradients(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            find_gradients(v, out)
+
+
+def find_clamps(node, out):
+    if isinstance(node, dict):
+        if node.get("type") == "minecraft:clamp":
+            out.append(node["max"])
+        for v in node.values():
+            find_clamps(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            find_clamps(v, out)
+
+
+class ScientificCeilingTest(unittest.TestCase):
+    """Д-113: scientific держит 512 блоков (Y = -64..447) без обрезки гор."""
+
+    def test_scientific_lifts_ceiling_and_rewrites_spawn_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jar = root / "26.4.1.jar"
+            out = root / "hmod"
+            make_synthetic_server_jar(jar)
+            generate(jar, out, version="v1-dev-w")
+
+            for mode in MODES:
+                df_dir = out / f"data/litospherity/worldgen/density_function/{mode}"
+                depth = json.loads((df_dir / "depth.json").read_text(encoding="utf-8"))
+                final = json.loads((df_dir / "final_density.json").read_text(encoding="utf-8"))
+                psl = json.loads(
+                    (df_dir / "preliminary_surface_level.json").read_text(encoding="utf-8")
+                )
+
+                gradients = []
+                find_gradients(depth, gradients)
+                find_gradients(final, gradients)
+                clamp_maxes = []
+                find_clamps(psl, clamp_maxes)
+
+                if mode == "scientific":
+                    # Градиент глубины растянут до 448 (та же производная -1/128).
+                    self.assertIn((-64, 448, 1.5, -2.5), gradients)
+                    self.assertNotIn((-64, 320, 1.5, -1.5), gradients)
+                    # Верхний слайд перенесён под потолок 447.
+                    self.assertIn((432, 448, 1.0, 0.0), gradients)
+                    self.assertNotIn((240, 256, 1.0, 0.0), gradients)
+                    # upper_bound preliminary_surface_level поднят до 448.
+                    self.assertIn(448.0, clamp_maxes)
+                    self.assertNotIn(320.0, clamp_maxes)
+                else:
+                    # Gameplay остаётся ванильным (потолок 320, слайд 240..256).
+                    self.assertIn((-64, 320, 1.5, -1.5), gradients)
+                    self.assertIn((240, 256, 1.0, 0.0), gradients)
+                    self.assertIn(320.0, clamp_maxes)
+
+                # spawn_target ищет точку спавна по нашим полям, а не по
+                # minecraft:overworld/* (которых в мире Литосферити нет).
+                ns = json.loads(
+                    (out / f"data/litospherity/worldgen/noise_settings/{mode}.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                # Ссылки в spawn_target — это ключи карты (ref → диапазон).
+                target_text = json.dumps(ns["spawn_target"])
+                self.assertIn(f"litospherity:{mode}/continents", target_text)
+                self.assertIn(f"litospherity:{mode}/erosion", target_text)
+                self.assertNotIn("minecraft:overworld/", target_text)
+
+    def test_no_water_keeps_vanilla_3d_noise(self):
+        """--no-water: чистый ванильный 3D-рельеф без обёрток calm/buffer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jar = root / "26.4.1.jar"
+            out = root / "hmod"
+            make_synthetic_server_jar(jar)
+            generate(jar, out, version="v1-dev-w", water=False)
+
+            for mode in MODES:
+                # base_3d_noise — чистый ванильный old_blended_noise (без mul на calm).
+                base = json.loads(
+                    (
+                        out
+                        / f"data/litospherity/worldgen/density_function/{mode}/base_3d_noise.json"
+                    ).read_text(encoding="utf-8")
+                )
+                self.assertEqual(base, {"type": "minecraft:old_blended_noise"})
+
+                # final_density роутера — без calm_surface_density и
+                # water_cave_buffer обёрток.
+                ns = json.loads(
+                    (out / f"data/litospherity/worldgen/noise_settings/{mode}.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(
+                    ns["noise_router"]["final_density"],
+                    f"litospherity:{mode}/final_density",
+                )
 
 
 if __name__ == "__main__":

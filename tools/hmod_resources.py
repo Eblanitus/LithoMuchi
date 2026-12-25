@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Г3 (docs/PLAN-HORIZON-PORT.md): generate Horizon .hmod data/ and assets/ from vanilla 26.3 server.jar.
+"""Г3 (docs/PLAN-HORIZON-PORT.md): generate Horizon .hmod data/ and assets/ from a vanilla server.jar (26.3 / 26.4.1).
 
-    python3 tools/hmod_resources.py <server.jar 26.3> <out_dir> [--version v1-dev-w]
+    python3 tools/hmod_resources.py <server.jar> <out_dir> [--version v1-dev-w] [--no-water]
 
 Rules enforced here (see docs/HORIZON-SDK-NOTES.md):
 - Horizon mounts every enabled mod's `data/` into ALL worlds (including existing
@@ -65,7 +65,12 @@ def field_node(field_name: str, mode: str, version: str) -> dict:
 
 
 def rewrite_overworld_refs(node, mode: str):
-    """Rewrite references to any of our 15 owned nodes to `litospherity:<mode>/<name>`."""
+    """Rewrite references to any of our 15 owned nodes to `litospherity:<mode>/<name>`.
+
+    References appear both as values (density function trees) and as map keys
+    (`noise_settings.spawn_target` binds field names to value ranges), so
+    string keys are rewritten too.
+    """
     if isinstance(node, str):
         prefix = "minecraft:overworld/"
         if node.startswith(prefix):
@@ -74,7 +79,12 @@ def rewrite_overworld_refs(node, mode: str):
                 return f"litospherity:{mode}/{tail}"
         return node
     if isinstance(node, dict):
-        return {k: rewrite_overworld_refs(v, mode) for k, v in node.items()}
+        out = {}
+        for k, v in node.items():
+            if isinstance(k, str):
+                k = rewrite_overworld_refs(k, mode)
+            out[k] = rewrite_overworld_refs(v, mode)
+        return out
     if isinstance(node, list):
         return [rewrite_overworld_refs(v, mode) for v in node]
     return node
@@ -154,6 +164,71 @@ def water_cave_buffer_density(original, mode: str, version: str) -> dict:
     }
 
 
+# Ceiling lift for `mode == "scientific"` (512 blocks, Y = -64..447):
+# vanilla's 384-block ceiling cuts terrain at 240..256 and clamps the depth
+# gradient at Y=320. The scientific mode stretches the same derivative
+# (-1/128 per block) to Y=448 so mountains survive to ~430 and fade into the
+# 447 ceiling instead of being sliced.
+
+# Gradient by `y` from -64..320 (1.5 → -1.5): keep the same -1/128 derivative
+# but stretch to -64..448 (1.5 → -2.5).
+SCIENTIFIC_DEPTH_FROM = (-64, 320, 1.5, -1.5)
+SCIENTIFIC_DEPTH_TO = (-64, 448, 1.5, -2.5)
+
+# Upper fade slide 240..256 (1.0 → 0.0): same width, moved under the ceiling.
+SCIENTIFIC_SLIDE_FROM = (240, 256, 1.0, 0.0)
+SCIENTIFIC_SLIDE_TO = (432, 448, 1.0, 0.0)
+
+# preliminary_surface_level `upper_bound` clamp max.
+SCIENTIFIC_PSL_MAX_FROM = 320.0
+SCIENTIFIC_PSL_MAX_TO = 448.0
+
+
+def _is_gradient(node, spec) -> bool:
+    from_c, to_c, from_v, to_v = spec
+    return (
+        isinstance(node, dict)
+        and node.get("type") == "minecraft:gradient"
+        and node.get("axis") == "y"
+        and node.get("from_coordinate") == from_c
+        and node.get("to_coordinate") == to_c
+        and node.get("from_value") == from_v
+        and node.get("to_value") == to_v
+    )
+
+
+def raise_ceiling_512(node):
+    """Lift the vanilla 320-block ceiling to 512 blocks for scientific mode.
+
+    Recursively rewrites `depth`/`final_density`/`preliminary_surface_level`:
+    - the -64..320 depth gradient becomes -64..448 (same -1/128 per block);
+    - the 240..256 upper fade slide becomes 432..448 (mountains to ~430 stay);
+    - the preliminary_surface_level `upper_bound` clamp max 320.0 → 448.0.
+    """
+    if isinstance(node, dict):
+        if _is_gradient(node, SCIENTIFIC_DEPTH_FROM):
+            out = dict(node)
+            out["from_coordinate"], out["to_coordinate"] = SCIENTIFIC_DEPTH_TO[0], SCIENTIFIC_DEPTH_TO[1]
+            out["from_value"], out["to_value"] = SCIENTIFIC_DEPTH_TO[2], SCIENTIFIC_DEPTH_TO[3]
+            return out
+        if _is_gradient(node, SCIENTIFIC_SLIDE_FROM):
+            out = dict(node)
+            out["from_coordinate"], out["to_coordinate"] = SCIENTIFIC_SLIDE_TO[0], SCIENTIFIC_SLIDE_TO[1]
+            out["from_value"], out["to_value"] = SCIENTIFIC_SLIDE_TO[2], SCIENTIFIC_SLIDE_TO[3]
+            return out
+        if (
+            node.get("type") == "minecraft:clamp"
+            and node.get("max") == SCIENTIFIC_PSL_MAX_FROM
+        ):
+            out = dict(node)
+            out["max"] = SCIENTIFIC_PSL_MAX_TO
+            return out
+        return {k: raise_ceiling_512(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [raise_ceiling_512(v) for v in node]
+    return node
+
+
 def generate(
     jar_path: str | Path,
     out_dir: str | Path,
@@ -186,19 +261,33 @@ def generate(
                 field_node(field_name, mode, version),
             )
 
-        # 2. Calm-masked base_3d_noise in our own namespace (never touches minecraft:*).
-        write(
-            out,
-            f"data/litospherity/worldgen/density_function/{mode}/base_3d_noise.json",
-            {
+        # 2. base_3d_noise in our own namespace (never touches minecraft:*).
+        # With `water=True` the live 3D noise is masked by `calm` inside our
+        # water corridors; with `--no-water` (water update paused) it stays a
+        # pure vanilla `old_blended_noise`.
+        if water:
+            base_3d_node = {
                 "type": "minecraft:mul",
                 "left": field_node("calm", mode, version),
                 "right": base_3d_noise,
-            },
+            }
+        else:
+            base_3d_node = base_3d_noise
+        write(
+            out,
+            f"data/litospherity/worldgen/density_function/{mode}/base_3d_noise.json",
+            base_3d_node,
         )
 
         # 3. Derived overworld density functions rewritten to our namespace.
+        # In scientific mode the 320-block ceiling lifts to 512 (Y = -64..447).
         for df_name, body in derived_vanilla.items():
+            if mode == "scientific" and df_name in (
+                "depth",
+                "final_density",
+                "preliminary_surface_level",
+            ):
+                body = raise_ceiling_512(body)
             write(
                 out,
                 f"data/litospherity/worldgen/density_function/{mode}/{df_name}.json",
@@ -211,20 +300,26 @@ def generate(
         s["aquifers"] = rewrite_overworld_refs(s["aquifers"], mode)
         if "debug_functions" in s:
             s["debug_functions"] = rewrite_overworld_refs(s["debug_functions"], mode)
+        # Spawn search must use our rewritten fields, not minecraft:overworld/*.
+        if "spawn_target" in s:
+            s["spawn_target"] = rewrite_overworld_refs(s["spawn_target"], mode)
         s["aquifers"]["lava"] = {
             "type": "litospherity:lava_aquifer",
             "mode": mode,
             "version": version,
         }
-        s["noise_router"]["final_density"] = water_cave_buffer_density(
-            calm_surface_density_for_mode(
-                s["noise_router"]["final_density"],
+        if water:
+            s["noise_router"]["final_density"] = water_cave_buffer_density(
+                calm_surface_density_for_mode(
+                    s["noise_router"]["final_density"],
+                    mode=mode,
+                    version=version,
+                ),
                 mode=mode,
                 version=version,
-            ),
-            mode=mode,
-            version=version,
-        )
+            )
+        # With `water=False` the router keeps the plain
+        # `litospherity:<mode>/final_density` (no calm/water_cave_buffer).
         if mode == "scientific":
             s["noise"]["min_y"] = -64
             s["noise"]["height"] = 512
