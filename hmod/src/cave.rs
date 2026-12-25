@@ -29,7 +29,10 @@ use mod_api::{
     DatapackField, DatapackFieldKind, DatapackValue, FeatureContext, FeatureError, FeatureType,
 };
 
-use crate::density::{DEFAULT_VERSION, cached_water_cave_band, estimate_river_width};
+use crate::density::{
+    DEFAULT_VERSION, cached_water_cave_band, cached_water_cave_band_active,
+    estimate_river_width, estimate_river_width_active,
+};
 use crate::registry::{chunk_belongs_to_litospherity, generator_for, is_litospherity_world};
 
 /// Registered feature type name (`litospherity:cave`).
@@ -328,6 +331,9 @@ fn build_cave_plan(seed: i64, ocx: i32, ocz: i32, is_extra: bool) -> Option<Cave
 /// Small rivers (width < SMALL_RIVER_WIDTH_THRESHOLD) are excluded.
 fn calculate_flood_level(
     generator: &litho_core::Generator,
+    seed: i64,
+    mode: Mode,
+    version: GenVersion,
     waypoints: &[Waypoint],
 ) -> Option<i32> {
     let mut max_flood_level = None;
@@ -336,7 +342,8 @@ fn calculate_flood_level(
         let tunnel_bottom_y = (wp.y - wp.vert_r).floor() as i32;
         let nx = wp.x.round() as i32;
         let nz = wp.z.round() as i32;
-        let column = generator.water_column(f64::from(nx), f64::from(nz));
+        let column =
+            crate::ab_water::active_water_column(seed, mode, version, generator, nx, nz);
 
         let is_wet = column.level != litho_core::WaterColumn::NONE
             && (column.level > crate::water::SEA_LEVEL
@@ -364,7 +371,7 @@ fn calculate_flood_level(
         }
 
         if is_wet && column.kind == litho_core::SurfaceKind::River {
-            let width = estimate_river_width(generator, nx, nz);
+            let width = estimate_river_width_active(generator, seed, mode, version, nx, nz);
             if width < SMALL_RIVER_WIDTH_THRESHOLD {
                 continue;
             }
@@ -510,12 +517,49 @@ fn compute_column_cave_info(
     generator: &litho_core::Generator,
     seed: i64,
     mode: Mode,
+    version: GenVersion,
+    bx: i32,
+    bz: i32,
+) -> ColumnCaveInfo {
+    // Активная гидрология: колонки и полоса — из `ab_water`, если он включён.
+    let column =
+        crate::ab_water::active_water_column(seed, mode, version, generator, bx, bz);
+    let band = cached_water_cave_band_active(generator, seed, mode, version, bx, bz);
+    compute_column_cave_info_with(generator, seed, mode, column, band, bx, bz, |x, z| {
+        crate::ab_water::active_water_column(seed, mode, version, generator, x, z)
+    }, |x, z| {
+        estimate_river_width_active(generator, seed, mode, version, x, z)
+    })
+}
+
+/// Старая гидрология (для тестов и `should_protect_bank_rim`).
+#[allow(dead_code)]
+fn compute_column_cave_info_legacy(
+    generator: &litho_core::Generator,
+    seed: i64,
+    mode: Mode,
     bx: i32,
     bz: i32,
 ) -> ColumnCaveInfo {
     let column = generator.water_column(f64::from(bx), f64::from(bz));
     let band = cached_water_cave_band(generator, seed, bx, bz, mode);
+    compute_column_cave_info_with(generator, seed, mode, column, band, bx, bz, |x, z| {
+        generator.water_column(f64::from(x), f64::from(z))
+    }, |x, z| estimate_river_width(generator, x, z))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn compute_column_cave_info_with(
+    _generator: &litho_core::Generator,
+    _seed: i64,
+    _mode: Mode,
+    column: litho_core::WaterColumn,
+    band: Option<(i32, i32)>,
+    bx: i32,
+    bz: i32,
+    column_at: impl Fn(i32, i32) -> litho_core::WaterColumn,
+    river_width_at: impl Fn(i32, i32) -> f64,
+) -> ColumnCaveInfo {
     let is_wet = column.level != litho_core::WaterColumn::NONE
         && (column.level > crate::water::SEA_LEVEL
             || (column.level == crate::water::SEA_LEVEL
@@ -540,7 +584,7 @@ fn compute_column_cave_info(
         && column.kind == litho_core::SurfaceKind::River
         && column.bed != litho_core::WaterColumn::NONE
     {
-        if estimate_river_width(generator, bx, bz) < SMALL_RIVER_WIDTH_THRESHOLD {
+        if river_width_at(bx, bz) < SMALL_RIVER_WIDTH_THRESHOLD {
             is_small_river_zone = true;
         }
     }
@@ -555,7 +599,7 @@ fn compute_column_cave_info(
             }
             let nx = bx + dx;
             let nz = bz + dz;
-            let ncol = generator.water_column(f64::from(nx), f64::from(nz));
+            let ncol = column_at(nx, nz);
             let n_is_wet = ncol.level != litho_core::WaterColumn::NONE
                 && (ncol.level > crate::water::SEA_LEVEL
                     || (ncol.level == crate::water::SEA_LEVEL
@@ -567,7 +611,7 @@ fn compute_column_cave_info(
                     if !is_small_river_zone
                         && band.is_some()
                         && ncol.kind == litho_core::SurfaceKind::River
-                        && estimate_river_width(generator, nx, nz) < SMALL_RIVER_WIDTH_THRESHOLD
+                        && river_width_at(nx, nz) < SMALL_RIVER_WIDTH_THRESHOLD
                     {
                         is_small_river_zone = true;
                     }
@@ -623,7 +667,8 @@ fn should_protect_bank_rim(
     by: i32,
     bz: i32,
 ) -> bool {
-    let info = compute_column_cave_info(generator, seed, mode, bx, bz);
+    // Тесты этой ветки проверяют старую гидрологию на `v1-dev-w`.
+    let info = compute_column_cave_info_legacy(generator, seed, mode, bx, bz);
     should_protect_bank_rim_info(&info, by)
 }
 
@@ -696,7 +741,8 @@ impl FeatureType for CaveFeature {
                     }
 
                     // Calculate flood level for this cave plan (intersection with water bodies)
-                    let flood_level = calculate_flood_level(&generator, &plan.waypoints);
+                    let flood_level =
+                        calculate_flood_level(&generator, seed, mode, version, &plan.waypoints);
 
                     for wp in &plan.waypoints {
                         let reach_x = (wp.horiz_r * 2.0).ceil() as i32 + 1;
@@ -726,7 +772,9 @@ impl FeatureType for CaveFeature {
 
                                 let cache_idx = ((bz - z0) * 16 + (bx - x0)) as usize;
                                 let col_info = *col_cache[cache_idx].get_or_insert_with(|| {
-                                    compute_column_cave_info(&generator, seed, mode, bx, bz)
+                                    compute_column_cave_info(
+                                        &generator, seed, mode, version, bx, bz,
+                                    )
                                 });
 
                                 // Check bank rim protection BEFORE carving (O(1) via cached column info)
@@ -1178,7 +1226,8 @@ mod tests {
                 vert_r: 15.0,
             }];
 
-            let flood_level = calculate_flood_level(&g, &waypoints);
+            let flood_level =
+                calculate_flood_level(&g, seed, Mode::Gameplay, GenVersion::V1DevW, &waypoints);
             assert_eq!(flood_level, Some(level), "Flood level should be river water level for large river");
         }
     }
@@ -1214,7 +1263,8 @@ mod tests {
                 vert_r: 10.0,
             }];
 
-            let flood_level = calculate_flood_level(&g, &waypoints);
+            let flood_level =
+                calculate_flood_level(&g, seed, Mode::Gameplay, GenVersion::V1DevW, &waypoints);
             assert_eq!(flood_level, Some(level), "Flood level should be lake water level");
         }
     }

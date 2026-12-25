@@ -12,7 +12,7 @@ use crate::json::parse_object_strings;
 use crate::registry::{generator_for, record_density_chunk};
 
 /// Default generator version for `.hmod` worlds (PLAN-HORIZON-PORT, Д-146).
-pub const DEFAULT_VERSION: GenVersion = GenVersion::V1DevW;
+pub const DEFAULT_VERSION: GenVersion = GenVersion::V1DevW2;
 
 /// Safe finite range per field. Horizon panics if a value falls outside
 /// `range()`, so these bounds intentionally cover both gameplay and tall
@@ -95,6 +95,86 @@ pub struct FieldDensity {
     pub version: GenVersion,
 }
 
+impl FieldDensity {
+    /// Значение поля с биомными поправками новой гидрологии (`ab_water`):
+    /// - `Ridges`: новая пресная река/озеро -> 0.0; старая полоса реки на
+    ///   суше нового движка выталкивается наружу (±0.16);
+    /// - `Erosion`: пресная вода при `raw < -0.35` -> 0.15; болото и
+    ///   тропическое устье -> 0.78;
+    /// - `Vegetation`: влажность поднимается по `gallery_strength` вдоль
+    ///   новых рек и на тропических устьях (мангры).
+    fn column_value(
+        &self,
+        generator: &litho_core::Generator,
+        seed: i64,
+        x: i32,
+        z: i32,
+        cached_only: bool,
+    ) -> f64 {
+        let raw = generator.field_column(self.field, f64::from(x), f64::from(z));
+        if !crate::ab_water::AB_TEST_ACTIVE
+            || !matches!(
+                self.field,
+                Field::Ridges | Field::Erosion | Field::Vegetation
+            )
+        {
+            return raw;
+        }
+        let hint = crate::ab_water::biome_override(
+            seed,
+            self.mode,
+            self.version,
+            generator,
+            x,
+            z,
+            cached_only,
+        );
+        match self.field {
+            Field::Ridges => {
+                if let Some(hint) = hint
+                    && hint.is_fresh_water
+                    && !hint.is_swamp
+                    && !hint.is_salt_or_dry
+                {
+                    return 0.0;
+                }
+                // Суша, на которой старая гидрология рисовала полосу реки:
+                // выталкиваем гребень W наружу, чтобы биом/долина не
+                // оставались от старой сети.
+                if raw.abs() < 0.085 {
+                    let old = generator.water_column(f64::from(x), f64::from(z));
+                    if old.level != WaterColumn::NONE || old.kind == SurfaceKind::River {
+                        return if raw >= 0.0 { raw + 0.16 } else { raw - 0.16 };
+                    }
+                }
+                raw
+            }
+            Field::Erosion => {
+                if let Some(hint) = hint {
+                    if hint.is_swamp || hint.is_tropical_estuary {
+                        return 0.78;
+                    }
+                    if hint.is_fresh_water && !hint.is_salt_or_dry && raw < -0.35 {
+                        return 0.15;
+                    }
+                }
+                raw
+            }
+            Field::Vegetation => {
+                let mut value = raw;
+                if let Some(hint) = hint {
+                    value += f64::from(hint.gallery_strength) * 1.2;
+                    if hint.is_tropical_estuary {
+                        value = value.max(1.2);
+                    }
+                }
+                value
+            }
+            _ => raw,
+        }
+    }
+}
+
 impl DensityFunction for FieldDensity {
     fn range(&self) -> [f32; 2] {
         field_range(self.field)
@@ -110,6 +190,38 @@ impl DensityFunction for FieldDensity {
         let Ok(generator) = generator_for(seed, self.version, self.mode) else {
             return clamp_to_range(0.0, range);
         };
+        if crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(self.field, Field::Offset | Field::Calm)
+        {
+            let (sy, calm) = crate::ab_water::terrain_fields_cached_only(
+                seed,
+                self.mode,
+                self.version,
+                &generator,
+                position[0],
+                position[2],
+            );
+            let raw = match self.field {
+                Field::Offset => (sy - 128.0) / 128.0,
+                Field::Calm => calm,
+                _ => 0.0,
+            };
+            return clamp_to_range(raw, range);
+        }
+        if crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(
+                self.field,
+                Field::Ridges | Field::Erosion | Field::Vegetation
+            )
+        {
+            // В `sample` тайлы не строим: только готовые (cached_only).
+            return clamp_to_range(
+                self.column_value(&generator, seed, position[0], position[2], true),
+                range,
+            );
+        }
         clamp_to_range(
             generator.field_column(self.field, f64::from(position[0]), f64::from(position[2])),
             range,
@@ -169,15 +281,43 @@ impl DensityFunction for FieldDensity {
         };
 
         // Buffer layout is strictly Y fastest, then X, then Z.
-        // Because all column fields are Y-invariant, evaluate litho-core once per (x, z).
+        // Because all column fields are Y-invariant, evaluate once per (x, z).
+        let use_ab = crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(self.field, Field::Offset | Field::Calm);
+        let use_ab_biome = crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(
+                self.field,
+                Field::Ridges | Field::Erosion | Field::Vegetation
+            );
         let mut index = 0;
         for iz in 0..count[2] {
             let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
             let z = f64::from(bz);
             for ix in 0..count[0] {
                 let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
-                let value =
-                    clamp_to_range(generator.field_column(self.field, f64::from(bx), z), range);
+                let raw = if use_ab {
+                    let (sy, calm) = crate::ab_water::terrain_fields(
+                        seed,
+                        self.mode,
+                        self.version,
+                        &generator,
+                        bx,
+                        bz,
+                    );
+                    match self.field {
+                        Field::Offset => (sy - 128.0) / 128.0,
+                        Field::Calm => calm,
+                        _ => 0.0,
+                    }
+                } else if use_ab_biome {
+                    // В `fill` тайлы строим свободно (cached_only = false).
+                    self.column_value(&generator, seed, bx, bz, false)
+                } else {
+                    generator.field_column(self.field, f64::from(bx), z)
+                };
+                let value = clamp_to_range(raw, range);
                 let end = index + count[1];
                 out[index..end].fill(value);
                 index = end;
@@ -507,6 +647,51 @@ pub(crate) fn estimate_river_width(g: &litho_core::Generator, rx: i32, rz: i32) 
     f64::from(sx.min(sz))
 }
 
+/// [`estimate_river_width`] с активной гидрологией: при `AB_TEST_ACTIVE`
+/// колонки берутся из единого бесшовного движка `ab_water` (те же клетки,
+/// что видит игра), иначе — из старого генератора.
+pub(crate) fn estimate_river_width_active(
+    g: &litho_core::Generator,
+    seed: i64,
+    mode: Mode,
+    version: GenVersion,
+    rx: i32,
+    rz: i32,
+) -> f64 {
+    if crate::ab_water::AB_TEST_ACTIVE && version.is_w2() {
+        let column =
+            |x: i32, z: i32| crate::ab_water::water_column_cell(seed, mode, version, g, x, z);
+        let (mut sx, mut sz) = (1_i32, 1_i32);
+        for dir in [-1_i32, 1] {
+            for k in 1..=8 {
+                let c = column(rx + dir * k * 3, rz);
+                if (is_wet_column(&c) || is_submerged_sea_column(&c))
+                    && c.kind == SurfaceKind::River
+                {
+                    sx += 3;
+                } else {
+                    break;
+                }
+            }
+        }
+        for dir in [-1_i32, 1] {
+            for k in 1..=8 {
+                let c = column(rx, rz + dir * k * 3);
+                if (is_wet_column(&c) || is_submerged_sea_column(&c))
+                    && c.kind == SurfaceKind::River
+                {
+                    sz += 3;
+                } else {
+                    break;
+                }
+            }
+        }
+        f64::from(sx.min(sz))
+    } else {
+        estimate_river_width(g, rx, rz)
+    }
+}
+
 fn scan_nearest_river(
     generator: &litho_core::Generator,
     cx: i32,
@@ -684,6 +869,9 @@ fn water_cave_band_with_phase2(
     (hi >= lo).then_some((lo, hi))
 }
 
+/// Небуферизованный запрос полосы старого движка: только для тестов,
+/// рабочий код идёт через [`cached_water_cave_band`] или активный `ab_water`.
+#[cfg(test)]
 fn water_cave_band(generator: &litho_core::Generator, x: i32, z: i32) -> Option<(i32, i32)> {
     water_cave_band_with_phase2(generator, x, z, || scan_nearest_river(generator, x, z))
 }
@@ -728,6 +916,24 @@ pub(crate) fn cached_water_cave_band(
         };
     });
     band
+}
+
+/// [`cached_water_cave_band`] с активной гидрологией: при `AB_TEST_ACTIVE`
+/// полоса пещер берётся из `ab_water` (глобальный кеш тайлов строится
+/// по требованию), иначе — из старого кеша по старому генератору.
+pub(crate) fn cached_water_cave_band_active(
+    generator: &litho_core::Generator,
+    seed: i64,
+    mode: Mode,
+    version: GenVersion,
+    x: i32,
+    z: i32,
+) -> Option<(i32, i32)> {
+    if crate::ab_water::AB_TEST_ACTIVE && version.is_w2() {
+        crate::ab_water::cave_band(seed, mode, version, generator, x, z)
+    } else {
+        cached_water_cave_band(generator, seed, x, z, mode)
+    }
 }
 
 /// `{"type": "litospherity:water_cave_buffer", "mode": "gameplay"|"scientific", "version": "v1-dev-w"}`
@@ -776,6 +982,10 @@ impl DensityFunction for WaterCaveBuffer {
         let x = position[0];
         let z = position[2];
         let y = position[1];
+        if crate::ab_water::AB_TEST_ACTIVE && self.version.is_w2() {
+            let band = crate::ab_water::cave_band_cached_only(seed, self.mode, self.version, x, z);
+            return Self::value_in_band(band, y);
+        }
         
         // Check the regular water cave band first
         let band = cached_water_cave_band(
@@ -838,6 +1048,30 @@ impl DensityFunction for WaterCaveBuffer {
         let y_overlaps_shield =
             y_hi >= VANILLA_WATER_SHIELD_MIN_Y && y_lo <= VANILLA_WATER_SHIELD_MAX_Y;
 
+        if crate::ab_water::AB_TEST_ACTIVE && self.version.is_w2() {
+            let mut index = 0;
+            for iz in 0..count[2] {
+                let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
+                for ix in 0..count[0] {
+                    let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
+                    let band = generator.as_deref().and_then(|g| {
+                        crate::ab_water::cave_band(seed, self.mode, self.version, g, bx, bz)
+                    });
+                    let end = index + count[1];
+                    match band {
+                        None => out[index..end].fill(WATER_CAVE_BUFFER_OPEN),
+                        Some((lo, hi)) => {
+                            for (iy, value) in out[index..end].iter_mut().enumerate() {
+                                let by = origin[1].wrapping_add((iy as i32).wrapping_mul(step[1]));
+                                *value = Self::value_in_band(Some((lo, hi)), by);
+                            }
+                        }
+                    }
+                    index = end;
+                }
+            }
+            return;
+        }
         // Buffer layout is strictly Y fastest, then X, then Z; the band is a 2D
         // property of the column, so it is resolved once per (x, z).
         let mut index = 0;

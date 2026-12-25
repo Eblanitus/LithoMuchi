@@ -149,9 +149,11 @@ def water_cave_buffer_density(original, mode: str, version: str) -> dict:
     `litospherity:water_cave_buffer` returns `-1e6` outside the shell (leaving
     the vanilla density intact) and `1.0` inside it (solid), so vanilla noise
     caves and aquifers cannot undercut the bed or the banks of our water
-    bodies. Only the water-update version changes terrain.
+    bodies. Only the water-update versions change terrain (`v1-dev-w` and
+    `v1-dev-w2`; без обёртки у W2 ванильные аквайферы заливают срезанные
+    ниже моря сухие колонки «колодцами» на Y=62).
     """
-    if version != "v1-dev-w":
+    if version not in ("v1-dev-w", "v1-dev-w2"):
         return original
     return {
         "type": "minecraft:max",

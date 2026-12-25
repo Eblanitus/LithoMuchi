@@ -1216,6 +1216,13 @@ pub struct WaterUpdateParams {
     pub clear_above_blocks: f64,
     /// §6.6 point features. May be disabled for an otherwise identical A/B timing.
     pub point_lakes: bool,
+    /// W2 (`v1-dev-w2`): минимальный водосбор (клеток стока) нового истока.
+    pub w2_min_source_catchment: usize,
+    /// W2: ширина русла на крутом склоне, блоки (плавное сужение до 2).
+    pub w2_steep_core_blocks: f64,
+    /// W2: радиус влияния долины = `w2_reach_w * ширина + w2_reach_extra_blocks`.
+    pub w2_reach_w: f64,
+    pub w2_reach_extra_blocks: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1698,6 +1705,10 @@ impl Params {
                 beach_blocks: if game { 3.0 } else { 4.0 },
                 clear_above_blocks: 6.0,
                 point_lakes: true,
+                w2_min_source_catchment: 5,
+                w2_steep_core_blocks: 2.0,
+                w2_reach_w: 2.5,
+                w2_reach_extra_blocks: 32.0,
             },
             boundaries: BoundaryParams {
                 // σ=6° даёт типичные ±6° и хвосты до ±18°, без тонких октав:
@@ -2558,6 +2569,17 @@ impl Params {
                     wa.depression_min_depth_blocks
                 )
                 .unwrap();
+                // W2: ключи только у экспериментальной версии, хеш `v1-dev-w`
+                // и замороженных версий не меняется.
+                if self.version.is_w2() {
+                    writeln!(w, "water.w2_min_source_catchment={}", wa.w2_min_source_catchment)
+                        .unwrap();
+                    writeln!(w, "water.w2_steep_core_blocks={:?}", wa.w2_steep_core_blocks)
+                        .unwrap();
+                    writeln!(w, "water.w2_reach_w={:?}", wa.w2_reach_w).unwrap();
+                    writeln!(w, "water.w2_reach_extra_blocks={:?}", wa.w2_reach_extra_blocks)
+                        .unwrap();
+                }
             }
             let bd = &self.boundaries;
             for (name, value) in [
