@@ -1,8 +1,9 @@
 //! Реальный рельеф ванильного генератора 26.3 для `v1-dev-w` (`gameplay`):
 //! `offset/factor/jaggedness/calm` из ядра + ванильный `old_blended_noise`,
-//! `minecraft:jagged`, слайды и 4×8 интерполяция из `final_density.json`.
-//! Пещеры (`cave_layer`, `noodle`, `pillars`, …) и `beardifier` игнорируются:
-//! для поверхности они не нужны.
+//! `minecraft:jagged`, слайды, 4×8 интерполяция и полный ванильный 3D-шум пещер
+//! (`entrances`, `spaghetti_3d`, `spaghetti_2d`, `spaghetti_roughness`,
+//! `cave_layer`, `cave_cheese`, `pillars`, `noodle`) из `final_density.json`.
+//! `beardifier` (площадки под структуры) игнорируется.
 
 use horizon_core::density::{BlendedNoise, DensitySampler, LerpSampler, SamplerContext};
 use horizon_core::noise::{Noise, NoiseStack, NormalNoise};
@@ -18,11 +19,57 @@ const CELL_Y: i32 = 8;
 /// Уровней по Y на латтисе: от -64 до 320 включительно.
 const Y_LEVELS: usize = 49;
 
-/// Ванильные шумы поверхности, скомпилированные из мирового сида.
+const SINGLE_OCTAVE_AMP: f64 = 0.955388882960065;
+
+/// Ванильные шумы поверхности и 3D-пещер, скомпилированные из мирового сида.
 #[derive(Clone, Debug)]
 pub struct VanillaTerrain {
     blended: LerpSampler,
     jagged: NoiseStack,
+    // 3D cave noises (vanilla 26.3 Overworld)
+    cave_entrance: NoiseStack,
+    cave_layer: NoiseStack,
+    cave_cheese: NoiseStack,
+    spaghetti_3d_1: NoiseStack,
+    spaghetti_3d_2: NoiseStack,
+    spaghetti_3d_rarity: NoiseStack,
+    spaghetti_3d_thickness: NoiseStack,
+    spaghetti_roughness: NoiseStack,
+    spaghetti_roughness_modulator: NoiseStack,
+    spaghetti_2d: NoiseStack,
+    spaghetti_2d_elevation: NoiseStack,
+    spaghetti_2d_modulator: NoiseStack,
+    spaghetti_2d_thickness: NoiseStack,
+    pillar: NoiseStack,
+    pillar_rareness: NoiseStack,
+    pillar_thickness: NoiseStack,
+    noodle: NoiseStack,
+    noodle_thickness: NoiseStack,
+    noodle_ridge_a: NoiseStack,
+    noodle_ridge_b: NoiseStack,
+}
+
+fn build_noise(
+    factory: &horizon_core::random::XoroshiroPositionalRandom,
+    name: &str,
+    base_octave: i32,
+    octave_count: i32,
+    base_amplitude: f64,
+    modifiers: &[f64],
+) -> Result<NoiseStack, String> {
+    let mut b = NormalNoise::builder();
+    b.set_base_amplitude(base_amplitude)
+        .set_base_octave(base_octave)
+        .set_octave_count(octave_count)
+        .map_err(|e| format!("{name}: {e}"))?;
+    for (idx, &val) in modifiers.iter().enumerate() {
+        b.set_amplitude_modifier(idx as i32, val)
+            .map_err(|e| format!("{name}[{idx}]: {e}"))?;
+    }
+    b.build()
+        .map_err(|e| format!("{name}: {e}"))?
+        .create(&mut factory.from_hash_of(name))
+        .map_err(|e| format!("{name}: {e}"))
 }
 
 impl VanillaTerrain {
@@ -38,19 +85,67 @@ impl VanillaTerrain {
         .compile(&mut factory.from_hash_of("minecraft:terrain"))
         .map_err(|e| format!("minecraft:terrain: {e}"))?;
 
-        let mut jagged_builder = NormalNoise::builder();
-        jagged_builder
-            .set_base_amplitude(1.0383104856073737)
-            .set_base_octave(-16)
-            .set_octave_count(16)
-            .map_err(|e| format!("minecraft:jagged: {e}"))?;
-        let jagged = jagged_builder
-            .build()
-            .map_err(|e| format!("minecraft:jagged: {e}"))?
-            .create(&mut factory.from_hash_of("minecraft:jagged"))
-            .map_err(|e| format!("minecraft:jagged: {e}"))?;
+        let jagged = build_noise(&factory, "minecraft:jagged", -16, 16, 1.0383104856073737, &[])?;
 
-        Ok(Self { blended, jagged })
+        let cave_entrance = build_noise(
+            &factory,
+            "minecraft:cave_entrance",
+            -7,
+            3,
+            0.8500634887071167,
+            &[0.4, 0.5, 1.0],
+        )?;
+        let cave_layer = build_noise(&factory, "minecraft:cave_layer", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let cave_cheese = build_noise(
+            &factory,
+            "minecraft:cave_cheese",
+            -8,
+            9,
+            0.8361300524356068,
+            &[0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0],
+        )?;
+        let spaghetti_3d_1 = build_noise(&factory, "minecraft:spaghetti_3d_1", -7, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_3d_2 = build_noise(&factory, "minecraft:spaghetti_3d_2", -7, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_3d_rarity = build_noise(&factory, "minecraft:spaghetti_3d_rarity", -11, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_3d_thickness = build_noise(&factory, "minecraft:spaghetti_3d_thickness", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_roughness = build_noise(&factory, "minecraft:spaghetti_roughness", -5, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_roughness_modulator = build_noise(&factory, "minecraft:spaghetti_roughness_modulator", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_2d = build_noise(&factory, "minecraft:spaghetti_2d", -7, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_2d_elevation = build_noise(&factory, "minecraft:spaghetti_2d_elevation", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_2d_modulator = build_noise(&factory, "minecraft:spaghetti_2d_modulator", -11, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let spaghetti_2d_thickness = build_noise(&factory, "minecraft:spaghetti_2d_thickness", -11, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let pillar = build_noise(&factory, "minecraft:pillar", -7, 2, 0.9494731054427981, &[])?;
+        let pillar_rareness = build_noise(&factory, "minecraft:pillar_rareness", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let pillar_thickness = build_noise(&factory, "minecraft:pillar_thickness", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let noodle = build_noise(&factory, "minecraft:noodle", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let noodle_thickness = build_noise(&factory, "minecraft:noodle_thickness", -8, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let noodle_ridge_a = build_noise(&factory, "minecraft:noodle_ridge_a", -7, 1, SINGLE_OCTAVE_AMP, &[])?;
+        let noodle_ridge_b = build_noise(&factory, "minecraft:noodle_ridge_b", -7, 1, SINGLE_OCTAVE_AMP, &[])?;
+
+        Ok(Self {
+            blended,
+            jagged,
+            cave_entrance,
+            cave_layer,
+            cave_cheese,
+            spaghetti_3d_1,
+            spaghetti_3d_2,
+            spaghetti_3d_rarity,
+            spaghetti_3d_thickness,
+            spaghetti_roughness,
+            spaghetti_roughness_modulator,
+            spaghetti_2d,
+            spaghetti_2d_elevation,
+            spaghetti_2d_modulator,
+            spaghetti_2d_thickness,
+            pillar,
+            pillar_rareness,
+            pillar_thickness,
+            noodle,
+            noodle_thickness,
+            noodle_ridge_a,
+            noodle_ridge_b,
+        })
     }
 
     /// Верхний твёрдый блок колонки (`плотность > 0`), от 319 вниз до -64.
@@ -93,7 +188,7 @@ impl VanillaTerrain {
             ];
             let alpha_y = rem_y as f32 / CELL_Y as f32;
             let value = interpolate_corners(c, alpha_x, alpha_y, alpha_z);
-            if self.final_density(value, &outer, y) > 0.0 {
+            if self.final_density(value, &outer, x, y, z) > 0.0 {
                 return y;
             }
         }
@@ -111,6 +206,33 @@ impl VanillaTerrain {
         nx: usize,
         nz: usize,
         step: i32,
+    ) -> Vec<i32> {
+        self.surface_rect_inner(generator, x0, z0, nx, nz, step, false)
+    }
+
+    /// То же самое, что `surface_rect`, но по сухой поверхности до выреза
+    /// старых рек и озёр (`dry_surface_at`, без сглаживания 3D-шума `calm`).
+    pub fn surface_rect_dry(
+        &self,
+        generator: &Generator,
+        x0: i32,
+        z0: i32,
+        nx: usize,
+        nz: usize,
+        step: i32,
+    ) -> Vec<i32> {
+        self.surface_rect_inner(generator, x0, z0, nx, nz, step, true)
+    }
+
+    fn surface_rect_inner(
+        &self,
+        generator: &Generator,
+        x0: i32,
+        z0: i32,
+        nx: usize,
+        nz: usize,
+        step: i32,
+        dry: bool,
     ) -> Vec<i32> {
         if nx == 0 || nz == 0 {
             return Vec::new();
@@ -132,7 +254,11 @@ impl VanillaTerrain {
             let cz = lz_min + iz as i32 * CELL_XZ;
             for ix in 0..nlx {
                 let cx = lx_min + ix as i32 * CELL_XZ;
-                let fields = self.lattice_fields(generator, cx, cz);
+                let fields = if dry {
+                    self.lattice_fields_dry(generator, cx, cz)
+                } else {
+                    self.lattice_fields(generator, cx, cz)
+                };
                 let base = (iz * nlx + ix) * Y_LEVELS;
                 for iy in 0..Y_LEVELS {
                     let y = MIN_Y + iy as i32 * CELL_Y;
@@ -151,7 +277,14 @@ impl VanillaTerrain {
                 let rem_x = x.rem_euclid(CELL_XZ);
                 let lx0 = ((x - rem_x - lx_min) / CELL_XZ) as usize;
                 let alpha_x = rem_x as f32 / CELL_XZ as f32;
-                let outer = self.outer_fields(generator, x, z);
+                let outer = if dry {
+                    OuterFields {
+                        calm: 1.0,
+                        offset: 0.0,
+                    }
+                } else {
+                    self.outer_fields(generator, x, z)
+                };
                 let cols = [
                     (lz0 * nlx + lx0) * Y_LEVELS,
                     (lz0 * nlx + lx0 + 1) * Y_LEVELS,
@@ -159,9 +292,7 @@ impl VanillaTerrain {
                     ((lz0 + 1) * nlx + lx0 + 1) * Y_LEVELS,
                 ];
                 let mut surface = MIN_Y;
-                for y in (MIN_Y..=MAX_Y).rev() {
-                    let rem_y = y.rem_euclid(CELL_Y);
-                    let iy0 = ((y - rem_y - MIN_Y) / CELL_Y) as usize;
+                'scan: for iy0 in (0..(Y_LEVELS - 1)).rev() {
                     let iy1 = iy0 + 1;
                     let c = [
                         raw[cols[0] + iy0],
@@ -173,11 +304,21 @@ impl VanillaTerrain {
                         raw[cols[3] + iy0],
                         raw[cols[3] + iy1],
                     ];
-                    let alpha_y = rem_y as f32 / CELL_Y as f32;
-                    let value = interpolate_corners(c, alpha_x, alpha_y, alpha_z);
-                    if self.final_density(value, &outer, y) > 0.0 {
-                        surface = y;
-                        break;
+                    // Если все 8 углов ячейки <= 0 и нет внешней сглаживающей обёртки,
+                    // внутри ячейки плотность гарантированно <= 0.
+                    if outer.calm >= 1.0 && c.iter().all(|&v| v <= 0.0) {
+                        continue;
+                    }
+                    let y_lo = MIN_Y + iy0 as i32 * CELL_Y;
+                    let y_hi = (y_lo + CELL_Y - 1).min(MAX_Y);
+                    for y in (y_lo..=y_hi).rev() {
+                        let rem_y = y - y_lo;
+                        let alpha_y = rem_y as f32 / CELL_Y as f32;
+                        let value = interpolate_corners(c, alpha_x, alpha_y, alpha_z);
+                        if self.final_density(value, &outer, x, y, z) > 0.0 {
+                            surface = y;
+                            break 'scan;
+                        }
                     }
                 }
                 out[gz * nx + gx] = surface;
@@ -197,12 +338,42 @@ impl VanillaTerrain {
             0.0,
             z as f64 * 1500.0,
         ));
+        let spaghetti_2d_elev = 8.0 * self.spaghetti_2d_elevation.get3(x as f64, 0.0, z as f64);
         LatticeFields {
             offset: field_f32(generator, Field::Offset, x, z, -4.0, 4.0),
             factor: field_f32(generator, Field::Factor, x, z, 0.0, 16.0),
             calm: field_f32(generator, Field::Calm, x, z, 0.0, 1.0),
             jaggedness,
             jagged_noise,
+            spaghetti_2d_elev,
+        }
+    }
+
+    fn lattice_fields_dry(&self, generator: &Generator, x: i32, z: i32) -> LatticeFields {
+        let continents = field_f32(generator, Field::Continents, x, z, -2.0, 2.0);
+        let erosion = field_f32(generator, Field::Erosion, x, z, -2.0, 2.0);
+        let ridges = field_f32(generator, Field::Ridges, x, z, -2.0, 2.0);
+        let ridges_folded = field_f32(generator, Field::Pv, x, z, -2.0, 2.0);
+        let jaggedness = eval_jaggedness(continents, erosion, ridges, ridges_folded);
+        let jagged_noise = half_negative(self.jagged.get3(
+            x as f64 * 1500.0,
+            0.0,
+            z as f64 * 1500.0,
+        ));
+        let dry_y = generator
+            .dry_surface_at(x as f64, z as f64)
+            .ok()
+            .flatten()
+            .unwrap_or(63.0);
+        let offset = clamp_f32(((dry_y - 128.0) / 128.0) as f32, -4.0, 4.0);
+        let spaghetti_2d_elev = 8.0 * self.spaghetti_2d_elevation.get3(x as f64, 0.0, z as f64);
+        LatticeFields {
+            offset,
+            factor: field_f32(generator, Field::Factor, x, z, 0.0, 16.0),
+            calm: 1.0,
+            jaggedness,
+            jagged_noise,
+            spaghetti_2d_elev,
         }
     }
 
@@ -216,8 +387,91 @@ impl VanillaTerrain {
         OuterFields { calm, offset }
     }
 
-    /// Значение `sloped_cheese`, обёрнутое слайдами и `* 0.64`, но ДО
-    /// интерполяции и `squeeze` (латтис `minecraft:interpolated`).
+    fn spaghetti_roughness_fn(&self, x: f64, y: f64, z: f64) -> f32 {
+        let m = self.spaghetti_roughness_modulator.get3(x, y, z);
+        let mapped_mod = -0.05 * m - 0.05;
+        let r = self.spaghetti_roughness.get3(x, y, z).abs() - 0.4;
+        mapped_mod * r
+    }
+
+    fn cave_entrances(&self, x: i32, y: i32, z: i32, roughness: f32) -> f32 {
+        let xf = x as f64;
+        let yf = y as f64;
+        let zf = z as f64;
+        let ent = self.cave_entrance.get3(xf * 0.75, yf * 0.5, zf * 0.75)
+            + 0.37
+            + gradient_y(y, -10, 30, 0.3, 0.0);
+
+        let rarity = self.spaghetti_3d_rarity.get3(xf * 2.0, yf, zf * 2.0);
+        let (scale, mult) = if rarity < -0.5 {
+            (4.0 / 3.0, 0.75_f32)
+        } else if rarity < 0.0 {
+            (1.0, 1.0_f32)
+        } else if rarity < 0.5 {
+            (2.0 / 3.0, 1.5_f32)
+        } else {
+            (0.5, 2.0_f32)
+        };
+        let s1 = (self.spaghetti_3d_1.get3(xf * scale, yf * scale, zf * scale) * mult).abs();
+        let s2 = (self.spaghetti_3d_2.get3(xf * scale, yf * scale, zf * scale) * mult).abs();
+        let thick = self.spaghetti_3d_thickness.get3(xf, yf, zf) * -0.011500001 - 0.0765;
+        let s3d = clamp_f32(s1.max(s2) + thick, -1.0, 1.0);
+        ent.min(roughness + s3d)
+    }
+
+    fn spaghetti_2d_fn(&self, x: i32, y: i32, z: i32, elev_noise: f32) -> f32 {
+        let xf = x as f64;
+        let yf = y as f64;
+        let zf = z as f64;
+        let mod2d = self.spaghetti_2d_modulator.get3(xf * 2.0, yf, zf * 2.0);
+        let ws = if mod2d < -0.75 {
+            0.5_f64
+        } else if mod2d < -0.5 {
+            0.75_f64
+        } else if mod2d < 0.5 {
+            1.0_f64
+        } else if mod2d < 0.75 {
+            2.0_f64
+        } else {
+            3.0_f64
+        };
+        let inv_ws = 1.0 / ws;
+        let weird = (ws as f32) * self.spaghetti_2d.get3(xf * inv_ws, yf * inv_ws, zf * inv_ws).abs();
+        let tmod = 0.35 * self.spaghetti_2d_thickness.get3(xf * 2.0, yf, zf * 2.0) - 0.95;
+        let left = weird + 0.083 * tmod;
+        let elev = elev_noise + gradient_y(y, -64, 320, 8.0, -40.0);
+        let v = elev.abs() + tmod;
+        let right = v * v * v;
+        clamp_f32(left.max(right), -1.0, 1.0)
+    }
+
+    fn cave_pillars(&self, x: f64, y: f64, z: f64) -> f32 {
+        let p = self.pillar.get3(x * 25.0, y * 0.3, z * 25.0);
+        let rare = -1.0 - self.pillar_rareness.get3(x, y, z);
+        let thick = clamp_f32(0.55 * (self.pillar_thickness.get3(x, y, z) + 1.0), 0.0, 1.0);
+        let val = (p * 2.0 + rare) * (thick * thick * thick);
+        if val < 0.03 { -1_000_000.0 } else { val }
+    }
+
+    fn cave_noodle(&self, x: i32, y: i32, z: i32) -> f32 {
+        if !(-60..=320).contains(&y) {
+            return 64.0;
+        }
+        let xf = x as f64;
+        let yf = y as f64;
+        let zf = z as f64;
+        if self.noodle.get3(xf, yf, zf) < 0.0 {
+            return 64.0;
+        }
+        let thick = -0.075 - 0.025 * self.noodle_thickness.get3(xf, yf, zf);
+        const S: f64 = 2.6666666666666665;
+        let ra = self.noodle_ridge_a.get3(xf * S, yf * S, zf * S).abs();
+        let rb = self.noodle_ridge_b.get3(xf * S, yf * S, zf * S).abs();
+        1.5 * ra.max(rb) + thick
+    }
+
+    /// Значение `sloped_cheese` с 3D-пещерами, обёрнутое слайдами и `* 0.64`,
+    /// но ДО интерполяции и `squeeze` (латтис `minecraft:interpolated`).
     fn raw_corner(
         &self,
         ctx: &mut SamplerContext,
@@ -231,9 +485,36 @@ impl VanillaTerrain {
         let sloped = 4.0
             * quarter_negative((depth + jagged_term) * fields.factor)
             + fields.calm * self.blended_value(ctx, x, y, z);
+
+        let with_caves = if sloped < 1.5625 {
+            // Высоко в небе (sloped < -8.0) входы пещер не могут сделать плотность ещё меньше.
+            if sloped < -8.0 {
+                sloped
+            } else {
+                let rough = self.spaghetti_roughness_fn(x as f64, y as f64, z as f64);
+                let ent = self.cave_entrances(x, y, z, rough);
+                sloped.min(5.0 * ent)
+            }
+        } else {
+            let xf = x as f64;
+            let yf = y as f64;
+            let zf = z as f64;
+            let layer = self.cave_layer.get3(xf, yf * 8.0, zf);
+            let cheese = clamp_f32(self.cave_cheese.get3(xf, yf * (2.0 / 3.0), zf) + 0.27, -1.0, 1.0);
+            let cheese_depth = clamp_f32(-0.64 * sloped + 1.5, 0.0, 0.5);
+            let cheese_cave = 4.0 * layer * layer + cheese + cheese_depth;
+
+            let rough = self.spaghetti_roughness_fn(xf, yf, zf);
+            let ent = self.cave_entrances(x, y, z, rough);
+            let s2d = self.spaghetti_2d_fn(x, y, z, fields.spaghetti_2d_elev);
+            let carved = cheese_cave.min(ent).min(s2d + rough);
+            let pillars = self.cave_pillars(xf, yf, zf);
+            carved.max(pillars)
+        };
+
         let lower = gradient_y(y, -64, -40, 0.0, 1.0);
         let upper = gradient_y(y, 240, 256, 1.0, 0.0);
-        let inner = interp_alpha(upper, -0.078125, sloped);
+        let inner = interp_alpha(upper, -0.078125, with_caves);
         let outer = interp_alpha(lower, 0.1171875, inner);
         outer * 0.64
     }
@@ -244,16 +525,28 @@ impl VanillaTerrain {
             .expect("blended noise sample")
     }
 
-    fn final_density(&self, raw_interpolated: f32, outer: &OuterFields, y: i32) -> f32 {
+    fn final_density(
+        &self,
+        raw_interpolated: f32,
+        outer: &OuterFields,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> f32 {
         let squeezed = squeeze(raw_interpolated);
+        let base = if squeezed > 0.0 {
+            squeezed.min(self.cave_noodle(x, y, z))
+        } else {
+            squeezed
+        };
         if outer.calm >= 0.0 && outer.calm < 1.0 {
             let g = outer.offset + gradient_y(y, -64, 448, 1.50390625, -2.49609375);
             if g >= -64.0 && g < 0.02734375 {
                 let first = clamp_f32(4.0 * g, -1.0, 1.0);
-                return interp_alpha(outer.calm, first, squeezed);
+                return interp_alpha(outer.calm, first, base);
             }
         }
-        squeezed
+        base
     }
 }
 
@@ -263,6 +556,7 @@ struct LatticeFields {
     calm: f32,
     jaggedness: f32,
     jagged_noise: f32,
+    spaghetti_2d_elev: f32,
 }
 
 struct OuterFields {

@@ -21,10 +21,21 @@ pub enum GenVersion {
     /// На этапе ВО0 поведение копирует `V1DevR2` (тест `w1_water_update`);
     /// `v0`, `v1`, `v1-dev` и `v1-dev-r2` она не меняет.
     V1DevW,
+    /// Эксперимент «тектоника + климат + гладкая основа → сеть рек/озёр →
+    /// рельеф растёт вверх от долин». Не меняет `V1DevW` и замороженные
+    /// версии; поведение `V1DevW` остаётся прежним.
+    V1DevW2,
 }
 
 impl GenVersion {
-    pub const ALL: [Self; 5] = [Self::V0, Self::V1, Self::V1Dev, Self::V1DevR2, Self::V1DevW];
+    pub const ALL: [Self; 6] = [
+        Self::V0,
+        Self::V1,
+        Self::V1Dev,
+        Self::V1DevR2,
+        Self::V1DevW,
+        Self::V1DevW2,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -33,26 +44,33 @@ impl GenVersion {
             Self::V1Dev => "v1-dev",
             Self::V1DevR2 => "v1-dev-r2",
             Self::V1DevW => "v1-dev-w",
+            Self::V1DevW2 => "v1-dev-w2",
         }
     }
 
     /// Амплитуды в σ-единицах и узкий знак W применяются только здесь.
     /// Ветку нельзя включать для v0: его формулы заморожены (Д-026).
     pub const fn is_water_relief_dev(self) -> bool {
-        matches!(self, Self::V1Dev | Self::V1DevR2 | Self::V1DevW)
+        matches!(self, Self::V1Dev | Self::V1DevR2 | Self::V1DevW | Self::V1DevW2)
     }
 
     /// R2 (Ф6-В1): вода стоит и выше уровня моря. Только эта версия меняет
     /// `with_water` и снимает предел `hydrology.r1_max_level_km`.
     pub const fn is_water_relief_r2(self) -> bool {
-        matches!(self, Self::V1DevR2 | Self::V1DevW)
+        matches!(self, Self::V1DevR2 | Self::V1DevW | Self::V1DevW2)
     }
 
     /// Водное обновление (ПЛАН-WATER-UPDATE §6.1): механизмы R2 работают, но
     /// по новым правилам — уровни от `S0`, раздел параметров `water` в хеше.
     /// Только здесь в `canonical_text` попадает раздел `water`.
     pub const fn is_water_update(self) -> bool {
-        matches!(self, Self::V1DevW)
+        matches!(self, Self::V1DevW | Self::V1DevW2)
+    }
+
+    /// Эксперимент `v1-dev-w2`: гладкая макро-основа под сеть рек, рельеф
+    /// собирается вверх от долин. Только эта версия включает W2-ветки.
+    pub const fn is_w2(self) -> bool {
+        matches!(self, Self::V1DevW2)
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -96,6 +114,17 @@ mod tests {
                 .iter()
                 .position(|v| *v == GenVersion::V1DevW),
             Some(4)
+        );
+        assert!(GenVersion::V1DevW2.is_water_relief_dev());
+        assert!(GenVersion::V1DevW2.is_water_relief_r2());
+        assert!(GenVersion::V1DevW2.is_water_update());
+        assert!(GenVersion::V1DevW2.is_w2());
+        assert!(!GenVersion::V1DevW.is_w2());
+        assert_eq!(
+            GenVersion::ALL
+                .iter()
+                .position(|v| *v == GenVersion::V1DevW2),
+            Some(5)
         );
     }
 }

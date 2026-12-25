@@ -138,6 +138,75 @@ pub fn apply_with_pv(
     (vanilla, pv)
 }
 
+/// W2 (`v1-dev-w2`): гладкая макро-основа рельефа без локального шума
+/// PV-гребней, холмов и микробугров. Сохраняет тектонику, крупные горные
+/// пояса, плато и котловины, чтобы по ней строилась сеть рек и профили `W`.
+/// Для остальных версий не вызывается.
+pub fn apply_smooth_w2(
+    base: VanillaSample,
+    climate: &ClimateSample,
+    relief: &ReliefSample,
+    weights: &MorphoWeights,
+    params: &Params,
+) -> (VanillaSample, f64) {
+    debug_assert!(relief::validate(params).is_ok());
+    debug_assert!(morphoclimate::validate(params).is_ok());
+    let c = &params.climate;
+    let m = &params.morpho;
+    let r = &params.relief;
+    let surface = climate.surface;
+    let land = smoothstep(0.0, r.land_fade_km(), surface.e_km);
+    let zone = morphoclimate::mix(weights, params);
+    let a = smoothstep(r.a_lo, r.a_hi, relief.a);
+
+    // E без шума холмов и горных гребней: только крупные зоны и тектоника.
+    let e_relief = lerp(zone.e_flat, zone.e_hill, a);
+    let m_e = smoothstep(c.m_e_lo, c.m_e_hi, surface.mountain);
+    let e_relief = lerp(e_relief, c.e_mnt, m_e);
+    let e_relief = lerp(
+        e_relief,
+        c.e_plateau,
+        clamp01(surface.plateau * (1.0 - m_e)),
+    );
+    let e_relief = morphoclimate::remap_erosion(e_relief, weights, params);
+    let e_blend = smoothstep(-0.35, 0.05, surface.e_km);
+    let e_value = clamp(lerp(base.e, e_relief, e_blend), -1.0, 1.0);
+
+    // PV без октав гребней: среднее по зоне, плавно по A.
+    let mut pv = 0.0;
+    for (k, w) in weights.values.iter().enumerate() {
+        if *w <= 0.0 {
+            continue;
+        }
+        pv += w * lerp(m.pv_flat[k], m.pv_hill[k], a);
+    }
+    let pv = clamp(pv, m.pv_min, m.pv_max);
+    let magnitude = (pv + 1.0) / 3.0;
+    let mountain_weight = clamp01(weights.values[6] + weights.values[7]);
+    let sign_bias = weights.values[7] - weights.values[6];
+    let sign = if sign_bias >= 0.0 { 1.0 } else { -1.0 };
+    let _ = mountain_weight;
+    let w_relief = sign * magnitude;
+    let mut w_value = clamp(lerp(base.w, w_relief, land), -1.0, 1.0);
+    if params.version.is_water_update() && w_value.abs() < 0.055 {
+        w_value = w_value.signum() * 0.055;
+    }
+
+    let c_value = clamp(
+        base.c + land * (m.c_highland_gain * relief.a - m.c_basin_drop * relief.basin),
+        -1.0,
+        1.0,
+    );
+    let vanilla = VanillaSample {
+        c: c_value,
+        e: e_value,
+        w: w_value,
+        t: base.t,
+        h: base.h,
+    };
+    (vanilla, pv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::apply;

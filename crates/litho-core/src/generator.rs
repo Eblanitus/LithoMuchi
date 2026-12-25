@@ -707,8 +707,9 @@ impl Generator {
         } else {
             self.morpho_weights(x, z)?
         };
+        let base_raw = base;
         let (base, pv_relief) = crate::relief_fields::apply_with_pv(
-            base,
+            base_raw,
             &climate,
             &relief_sample,
             &morpho,
@@ -716,6 +717,20 @@ impl Generator {
             self.seed,
             &self.params,
         );
+        // W2: профиль W и сеть стока идут по гладкой макро-основе без
+        // локальных гребней PV, холмов и микробугров.
+        let (probe_c, probe_e, probe_pv) = if self.params.version.is_w2() {
+            let (smooth, pv_smooth) = crate::relief_fields::apply_smooth_w2(
+                base_raw,
+                &climate,
+                &relief_sample,
+                &morpho,
+                &self.params,
+            );
+            (smooth.c, smooth.e, pv_smooth)
+        } else {
+            (base.c, base.e, pv_relief)
+        };
         let hp = &self.params.height;
         // Тот же шум и та же длина волны, что в `surface_fields`; в `S0` он
         // не гасится рекой (`gate = 1`), а вычитается отдельным слагаемым.
@@ -739,9 +754,9 @@ impl Generator {
         let cold = morpho.values[6];
         let warm = morpho.values[7];
         let macro_h = crate::height::sample_micro(
-            base.c,
-            base.e,
-            pv_relief,
+            probe_c,
+            probe_e,
+            probe_pv,
             climate.surface.e_km,
             cold,
             warm,
@@ -750,17 +765,18 @@ impl Generator {
             shore_dist,
             &self.params,
         );
+        let w2 = self.params.version.is_w2();
         Some(WProbe {
             macro_y: macro_h.surface_y,
-            micro,
-            pv_relief,
-            base_c: base.c,
-            base_e: base.e,
+            micro: if w2 { 0.0 } else { micro },
+            pv_relief: probe_pv,
+            base_c: probe_c,
+            base_e: probe_e,
             e_km: climate.surface.e_km,
             cold,
             warm,
             shore_dist,
-            erosion_e: base.e,
+            erosion_e: probe_e,
             t_c: climate.temperature.t_c,
             aridity: climate.precip.ratio,
             plateau: crust.plateau,
@@ -793,7 +809,11 @@ impl Generator {
     pub fn with_params(seed: i64, mut params: Params) -> Result<Self, GenError> {
         let version = params.version;
         match version {
-            GenVersion::V0 | GenVersion::V1Dev | GenVersion::V1DevR2 | GenVersion::V1DevW => {}
+            GenVersion::V0
+            | GenVersion::V1Dev
+            | GenVersion::V1DevR2
+            | GenVersion::V1DevW
+            | GenVersion::V1DevW2 => {}
             GenVersion::V1 => return Err(GenError::UnsupportedVersion(version)),
         }
         // Ключ кэшей плит обязан соответствовать фактическим параметрам.
@@ -3368,9 +3388,9 @@ impl Generator {
         let morpho = self
             .morpho_weights(x, z)
             .ok_or(RiverNetError::InvalidInput { cell: (0, 0) })?;
-        let base = crate::vanilla::sample(climate, &class, x, z, self.seed, &self.params, 0.0);
+        let base_raw = crate::vanilla::sample(climate, &class, x, z, self.seed, &self.params, 0.0);
         let (base, pv_relief) = crate::relief_fields::apply_with_pv(
-            base,
+            base_raw,
             climate,
             &relief_sample,
             &morpho,
@@ -3378,6 +3398,18 @@ impl Generator {
             self.seed,
             &self.params,
         );
+        let w2_smooth = if self.params.version.is_w2() {
+            let (smooth, pv_smooth) = crate::relief_fields::apply_smooth_w2(
+                base_raw,
+                climate,
+                &relief_sample,
+                &morpho,
+                &self.params,
+            );
+            Some((smooth, pv_smooth))
+        } else {
+            None
+        };
         let water_update = self.params.version.is_water_update();
         let river_hydrology = HydrologySample {
             channels: water.channels,
@@ -3483,7 +3515,42 @@ impl Generator {
             )
         };
         let height = if apply_water {
-            if water_update {
+            if self.params.version.is_w2() {
+                // W2: гладкая макро-основа + локальная детализация, гаснущая
+                // у русла/поймы и растущая к водоразделам; высота собирается
+                // вверх от долин без raise_bank/protect_floor.
+                let (smooth, pv_smooth) = w2_smooth.expect("W2 smooth fields");
+                let s0_smooth = crate::height::sample_micro(
+                    smooth.c,
+                    smooth.e,
+                    pv_smooth,
+                    e_km,
+                    morpho.values[6],
+                    morpho.values[7],
+                    0.0,
+                    0.0,
+                    shore_dist,
+                    &self.params,
+                );
+                let detail_dy = dry.surface_y - s0_smooth.surface_y;
+                let cut = crate::height::with_water_w2(
+                    s0_smooth,
+                    detail_dy,
+                    &water,
+                    &self.params,
+                    Some((self.seed, x, z)),
+                );
+                let cut = crate::height::swamp_hummocks_w(
+                    cut,
+                    s0_smooth.surface_y,
+                    x,
+                    z,
+                    self.seed,
+                    &water,
+                    &self.params,
+                );
+                crate::height::lake_beach_w(cut, &water, climate.precip.ratio <= 1.0, &self.params)
+            } else if water_update {
                 // Вклад микробугров — отдельное слагаемое (6.1): разность
                 // двух вызовов; `gate` гасит бугры у воды в `with_water_w`.
                 let macro_h = crate::height::sample_micro(

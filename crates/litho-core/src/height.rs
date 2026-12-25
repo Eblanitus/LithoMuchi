@@ -1195,6 +1195,295 @@ pub fn with_water_w_at_guarded(
     raise_bank(height, water, params, 0.0)
 }
 
+/// W2 (`v1-dev-w2`): итоговая высота собирается вверх от долин по гладкой
+/// макро-основе. В русле — дно ниже зеркала `W`; за кромкой — плавный каркас
+/// долины по её типу с ограниченным радиусом; локальная детализация
+/// (`detail_dy`) равна нулю у русла/поймы и плавно растёт до 1 к водоразделам.
+/// Искусственные полки `raise_bank`/`protect_floor` здесь не применяются.
+#[allow(clippy::too_many_lines)]
+pub fn with_water_w2(
+    s0_smooth: HeightSample,
+    detail_dy: f64,
+    water: &HydrologySample,
+    params: &Params,
+    sample_pos: Option<(u64, f64, f64)>,
+) -> HeightSample {
+    let w = &params.water;
+    let h = &params.height;
+    let l = params.block.l_blocks;
+    let sea = SEA_LEVEL;
+    let land_y = s0_smooth.surface_y;
+    let s0_full = land_y + detail_dy;
+    let scientific = matches!(params.mode, crate::mode::Mode::Scientific);
+    let depth_max = if scientific { 8.0 } else { 5.0 };
+    let has_high_lake = water
+        .lakes
+        .water_hit
+        .is_some_and(|hit| hit.inside && hit.level_blocks.is_some_and(|level| level > sea));
+    let natural_ocean = land_y <= sea - 1.5 && !has_high_lake;
+    let estuary = water.estuary.clamp(0.0, 1.0);
+    let mut best: Option<(f64, f64, f64, FlowClass)> = None;
+    let mut best_key = f64::INFINITY;
+    let mut best_from_wadi = false;
+    let mut d_wet_min = f64::INFINITY;
+    for hit in water
+        .channels
+        .nearest
+        .iter()
+        .chain(water.channels.extra.iter())
+    {
+        let is_wadi = hit.reach_kind == crate::channel::ReachKind::Wadi;
+        if is_wadi {
+            let w_blocks = (hit.core_l * l).max(1.0);
+            let half = 0.5 * w_blocks;
+            let d_abs = hit.distance_l * l;
+            if d_abs <= half + 6.0 {
+                let candidate = if d_abs <= half {
+                    (s0_full - 2.0).max(h.min_y)
+                } else {
+                    (s0_full - 2.0 + (d_abs - half) / 3.0)
+                        .min(s0_full)
+                        .max(h.min_y)
+                };
+                if best.is_none() || (best_from_wadi && candidate < best_key) {
+                    best_key = candidate;
+                    best_from_wadi = true;
+                    best = Some((candidate, SEA_LEVEL, 0.0, FlowClass::Calm));
+                }
+            }
+            continue;
+        }
+        let Some(level) = hit.level_blocks else {
+            continue;
+        };
+        if land_y < sea && level > sea {
+            continue;
+        }
+        let w_blocks = (hit.core_l * l).max(1.0);
+        let braided = hit.valley_class == crate::water_profile::ValleyClass::Braided;
+        let half = if braided {
+            1.25 * w_blocks
+        } else {
+            0.5 * w_blocks * (1.0 + estuary)
+        };
+        let d_abs = hit.distance_l * l;
+        if d_abs - half < d_wet_min {
+            d_wet_min = d_abs - half;
+        }
+        let bend = hit.bank_bend();
+        let bank_edge = half + 2.0 + hit.bar_width(l);
+        let fp = w.floodplain_w[hit.valley_class.table_index()] * w_blocks * (1. + bend.min(0.));
+        let reach = (w.w2_reach_w * w_blocks + w.w2_reach_extra_blocks)
+            .max(bank_edge + fp + 2.0);
+        if d_abs > reach {
+            continue;
+        }
+        let t_out = if d_abs <= bank_edge {
+            0.0
+        } else {
+            ((d_abs - bank_edge) / (reach - bank_edge).max(1.0)).clamp(0.0, 1.0)
+        };
+        let w_detail = smoothstep(0.0, 1.0, t_out);
+        let base_surface = land_y + detail_dy * w_detail;
+        let guard_step = hit.flow_class != FlowClass::Calm || hit.near_step;
+        let bank_level = if guard_step { level } else { level - 1.0 };
+        let candidate = if d_abs <= half {
+            if braided {
+                let bar = if let Some((seed, x, z)) = sample_pos {
+                    let n = crate::noise::fbm2_unit(
+                        crate::seed::subseed(seed, "water.braided.bar"),
+                        x / 10.0,
+                        z / 10.0,
+                        1.0,
+                        2,
+                        0.5,
+                    );
+                    d_abs <= 0.78 * half && n > 0.25
+                } else {
+                    let phase = (hit.along * 12.0 / w_blocks.max(1.0)).fract();
+                    let cross = (d_abs / w_blocks.max(1.0)).fract();
+                    phase < 0.45 && (cross < 0.18 || cross > 0.82)
+                };
+                if bar {
+                    (level + 1.0).min(s0_full)
+                } else {
+                    (level - 2.0).max(h.min_y)
+                }
+            } else if hit.delta_strength > 0.0 {
+                let depth = hit.depth_blocks.clamp(2.0, depth_max);
+                let shape = (1.0 - (d_abs / half.max(1.0)).powi(2)).max(0.45);
+                (level - depth * shape).max(h.min_y).min(level - 2.0)
+            } else {
+                let depth = hit.depth_blocks.clamp(1.0, depth_max);
+                let shape = (1.0 - (d_abs / half.max(0.5)).powi(2)).max(0.35);
+                let base = level - depth * shape;
+                if let Some((seed, x, z)) = sample_pos {
+                    let n = crate::noise::fbm2_unit(
+                        crate::seed::subseed(seed, "water.river.bed"),
+                        x / 12.0,
+                        z / 12.0,
+                        1.0,
+                        2,
+                        0.5,
+                    )
+                    .clamp(-1.0, 1.0);
+                    let carved = (depth * shape + n).clamp(1.0, depth_max);
+                    (level - carved).max(h.min_y).min(level - 1.0)
+                } else {
+                    base
+                }
+            }
+        } else if d_abs <= bank_edge {
+            bank_level
+        } else {
+            let x = d_abs - bank_edge;
+            let frame = match hit.valley_class {
+                crate::water_profile::ValleyClass::Canyon => {
+                    let every = w.canyon_step_every.max(1e-6);
+                    let steps = (x / every).max(0.0);
+                    let k = steps.floor();
+                    let frac = steps - k;
+                    if k < 1.0 {
+                        let t = smoothstep(0.0, 1.0, steps.clamp(0.0, 1.0));
+                        lerp(level, level + 1.0 + w.canyon_step_blocks, t)
+                    } else {
+                        let lo = level + 1.0 + w.canyon_step_blocks * k;
+                        lerp(lo, lo + w.canyon_step_blocks, smoothstep(0.0, 1.0, frac))
+                    }
+                }
+                crate::water_profile::ValleyClass::GlacialU => {
+                    if x <= 16.0 {
+                        level + 1.0 + x * x / 8.0
+                    } else {
+                        level + 1.0 + 16.0 * 16.0 / 8.0 + 4.0 * (x - 16.0)
+                    }
+                }
+                crate::water_profile::ValleyClass::MountainV => level + 1.0 + 1.1 * x,
+                crate::water_profile::ValleyClass::Upland => level + 0.6 * x,
+                crate::water_profile::ValleyClass::Braided => level + 0.12 * x,
+                crate::water_profile::ValleyClass::Plain => level + 0.22 * x,
+            };
+            lerp(frame, base_surface, smoothstep(0.55, 1.0, t_out))
+        };
+        let final_y = candidate.min(base_surface);
+        let candidate_key = final_y;
+        let strength = if d_abs <= half { 1.0 } else { 0.0 };
+        if best_from_wadi || candidate_key < best_key {
+            best_key = candidate_key;
+            best_from_wadi = false;
+            best = Some((final_y, level, strength, hit.flow_class));
+        }
+    }
+    let lake_edge = water
+        .lakes
+        .water_hit
+        .or(water.lakes.shore_hit)
+        .filter(|hit| hit.kind.has_water())
+        .map(|hit| {
+            if hit.inside {
+                0.0
+            } else {
+                hit.distance_l * l - w.lake_calm_pad_blocks
+            }
+        });
+    let calm_d = d_wet_min.min(lake_edge.unwrap_or(f64::INFINITY));
+    let dry_basin_near = params.version.is_water_update()
+        && water.lakes.shore_hit.or(water.lakes.water_hit)
+            .is_some_and(|hit| hit.kind == crate::lake::LakeKind::DryBasin);
+    let calm = if dry_basin_near {
+        1.0
+    } else if calm_d <= 0.0 || water.water > 0.0 {
+        0.0
+    } else if calm_d.is_finite() {
+        smoothstep(w.calm_blocks[0], w.calm_blocks[1], calm_d)
+    } else {
+        1.0
+    };
+    let mut surface = best.map_or(s0_full, |b| b.0).min(s0_full);
+    let mut water_y = sea;
+    let mut cut = 0.0_f64;
+    let mut river_flow = Default::default();
+    if let Some((v_y, mirror, strength, flow)) = best {
+        if !natural_ocean && v_y < mirror && strength >= 1.0 {
+            cut = strength;
+            water_y = mirror;
+            river_flow = flow;
+            surface = surface.min(s0_full);
+        }
+    }
+    let mut height = HeightSample {
+        surface_y: surface,
+        water_y,
+        bed_y: surface,
+        water_strength: cut,
+        river_flow,
+        wet_kind: if cut > 0.0 {
+            crate::hydrology::SurfaceKind::River
+        } else {
+            crate::hydrology::SurfaceKind::Land
+        },
+        calm: clamp01(calm.min(s0_smooth.calm)),
+        ..s0_smooth
+    };
+    height.offset = (surface - SURFACE_BASE) / OFFSET_SCALE;
+    if natural_ocean {
+        return height;
+    }
+    if let Some(hit) = water.lakes.water_hit.filter(|hit| hit.inside) {
+        if let Some(mirror) = hit.level_blocks.filter(|level| land_y < *level) {
+            let (k, max_depth) =
+                if hit.rift || hit.body == crate::water_profile::WaterBody::RiftLake {
+                    (1.5, if scientific { 40. } else { 24. })
+                } else if hit.body == crate::water_profile::WaterBody::GlacialLake {
+                    (1.0, if scientific { 20. } else { 12. })
+                } else if hit.kind == crate::lake::LakeKind::InlandSea {
+                    (0.5, if scientific { 24. } else { 16. })
+                } else {
+                    (0.5, if scientific { 12. } else { 8. })
+                };
+            let dz = mirror - land_y;
+            let bed = if dz <= 1.0 {
+                (mirror - 1.0).min(s0_full)
+            } else {
+                (land_y - k * dz).max(mirror - 1.0 - max_depth).min(s0_full)
+            };
+            let bed = if cut > 0.0 { bed.min(surface) } else { bed };
+            height.surface_y = bed.max(h.min_y);
+            height.bed_y = height.surface_y;
+            height.water_y = mirror;
+            height.water_strength = hit.water_strength;
+            height.wet_kind = match hit.kind {
+                crate::lake::LakeKind::InlandSea | crate::lake::LakeKind::SeaConnected => {
+                    crate::hydrology::SurfaceKind::InlandSea
+                }
+                crate::lake::LakeKind::Swamp => crate::hydrology::SurfaceKind::Swamp,
+                crate::lake::LakeKind::SaltLake => crate::hydrology::SurfaceKind::SaltLake,
+                _ => crate::hydrology::SurfaceKind::Lake,
+            };
+            height.offset = (height.surface_y - SURFACE_BASE) / OFFSET_SCALE;
+            return height;
+        }
+    }
+    if cut > 0.0 {
+        return height;
+    }
+    if let Some(hit) = water
+        .lakes
+        .shore_hit
+        .filter(|h| h.inside && matches!(h.kind, crate::lake::LakeKind::DryBasin))
+    {
+        let flat_bottom = hit.level_blocks.map(|l| l.min(s0_full)).unwrap_or(s0_full);
+        height.surface_y = flat_bottom.min(s0_full).max(params.height.min_y);
+        height.bed_y = height.surface_y;
+        height.water_y = SEA_LEVEL;
+        height.water_strength = 0.0;
+        height.wet_kind = crate::hydrology::SurfaceKind::DryBasin;
+        height.offset = (height.surface_y - SURFACE_BASE) / OFFSET_SCALE;
+        return height;
+    }
+    height
+}
+
 /// ВО7-1 (§7.4): болото выше моря — кочки вровень с водой `min(S0, L)` и
 /// окна воды по 2D-шуму (λ 12 / 16 блоков) глубиной `D = 1..2` (`min(S0, L - 1 - D)`).
 /// Поверхность внутри контура только опускается; доля воды — 35–55 %.

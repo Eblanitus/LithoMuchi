@@ -15,7 +15,7 @@
 //!   (`max_y = 447`), gameplay 384 (`max_y = 319`).
 
 use litho_core::water_profile::{BedMaterial, WaterBody};
-use litho_core::{FlowClass, GenVersion, Mode, SurfaceKind, WaterColumn};
+use litho_core::{GenVersion, Mode, SurfaceKind, WaterColumn};
 use mod_api::{
     BiomeModifier, BiomeModifierOperation, BlockKey, BlockState, DatapackEntry, DatapackField,
     DatapackFieldKind, DatapackValue, FeatureContext, FeatureError, FeatureType, HeightmapType,
@@ -34,33 +34,24 @@ pub const SEA_LEVEL: i32 = 63;
 const SIDE: usize = 18;
 
 /// How many solid blocks above the mirror can be removed (§8.1).
-const CLEAR_ABOVE: i32 = 6;
+///
+/// Согласован с предельным врезом рек `LEVEL_MAX_CUT` в `ab_water` (9):
+/// билинейная кромка берега над водой не поднимается выше ~+9, поэтому
+/// над рекой не остаётся земляных потолков (аудит мира 0_5_2).
+const CLEAR_ABOVE: i32 = 8;
 
 /// Максимальная высота стенки герметизации: стена имеет право подлатать
 /// только мелкий стык, т.е. `top - bottom + 1 <= MAX_SEAL_WALL_HEIGHT`.
 const MAX_SEAL_WALL_HEIGHT: i32 = 2;
 
-/// ВВ2: длина волны пятен `disk_sand`/`disk_gravel`/`disk_clay` в блоках.
-const PATCH_SCALE: f64 = 10.0;
-
-/// ВВ2: доля берега с пятном песка/гравия/глины у обычной воды (~30 %).
-const ORDINARY_SHORE_THRESHOLD: f64 = 0.62;
-
-/// ВВ2: спецматериалы (соль, болото, кратер, подмыв) кроют берег почти везде,
-/// но с рваной кромкой.
-const SPECIAL_SHORE_THRESHOLD: f64 = 0.20;
-
-/// ВВ2: второй блок суши у спецматериала — реже.
-const SPECIAL_SHORE_TOP_THRESHOLD: f64 = 0.40;
-
-/// ВВ2: доля естественного дна, которую пятна не трогают.
-const BED_PATCH_THRESHOLD: f64 = 0.55;
-
-/// ВВ2: редкие проплешины родной породы среди гравия/гальки.
-const ROCKY_NATURAL_THRESHOLD: f64 = 0.18;
-
-const NOISE_OCTAVE: u64 = 0x9E37_79B9_7F4A_7C15;
-const NOISE_MATERIAL: u64 = 0x51ED_2709_9D1B_8F1C;
+/// ВВ2: единая формула пятен живёт в [`crate::ab_water`] — игра и песочница
+/// (`w2_ab_seamless`) читают одни и те же константы и функции, поэтому
+/// `*_materials.png` совпадает с реальными блоками 1-в-1.
+use crate::ab_water::{
+    ORDINARY_SHORE_THRESHOLD, SPECIAL_SHORE_THRESHOLD, SPECIAL_SHORE_TOP_THRESHOLD,
+    is_special_bed_column as is_special_bed, is_special_shore_column as is_special_shore,
+    patch_noise,
+};
 
 /// Индексы `SURFACE_BLOCKS` для подражания соседу в `sealing`.
 const GRASS_SURFACE: usize = 0;
@@ -81,13 +72,16 @@ const VERSION_TEXT_MAX_LEN: u32 = 32;
 
 /// Schema of the feature config: `{"type": "litospherity:water"}` is enough.
 pub fn config_fields() -> Vec<DatapackField> {
-    vec![DatapackField::with_default(
-        "version",
-        DatapackFieldKind::Text {
-            max_len: VERSION_TEXT_MAX_LEN,
-        },
-        DatapackValue::Text(DEFAULT_VERSION.as_str().to_owned()),
-    )]
+    vec![
+        DatapackField::with_default(
+            "version",
+            DatapackFieldKind::Text {
+                max_len: VERSION_TEXT_MAX_LEN,
+            },
+            DatapackValue::Text(DEFAULT_VERSION.as_str().to_owned()),
+        ),
+        DatapackField::with_default("ab_test", DatapackFieldKind::Bool, DatapackValue::Bool(false)),
+    ]
 }
 
 /// `litospherity:water`: the placer.
@@ -164,12 +158,21 @@ impl FeatureType for WaterFeature {
         if !chunk_belongs_to_litospherity(context, &generator, seed, mode, x0, z0) {
             return Ok(false);
         }
+        // Подстраховка интеграции: единый движок выбирается и по
+        // `AB_TEST_ACTIVE && version.is_w2()`, а не только по `ab_test: true`
+        // в JSON конфига (§аудит 0_5_2, п.6).
+        let ab_test = matches!(context.config().get("ab_test"), Some(DatapackValue::Bool(true)))
+            || (crate::ab_water::AB_TEST_ACTIVE && version.is_w2());
         let mut columns = [WaterColumn::default(); SIDE * SIDE];
         for j in 0..SIDE {
             for i in 0..SIDE {
                 let x = x0 - 1 + i as i32;
                 let z = z0 - 1 + j as i32;
-                columns[j * SIDE + i] = generator.water_column(f64::from(x), f64::from(z));
+                columns[j * SIDE + i] = if ab_test {
+                    crate::ab_water::water_column(seed, mode, version, &generator, x, z)
+                } else {
+                    generator.water_column(f64::from(x), f64::from(z))
+                };
             }
         }
 
@@ -452,6 +455,11 @@ impl FeatureType for WaterFeature {
                 if column.level != WaterColumn::NONE {
                     continue;
                 }
+                // Сухие вади красит отдельный проход ниже: у вади нет воды,
+                // `shore_level` не определён, а красить нужно только дно русла.
+                if column.body == WaterBody::DryBasin || column.kind == SurfaceKind::DryBasin {
+                    continue;
+                }
                 let Some(shore) = palette.material_state(column.shore_mat) else {
                     continue;
                 };
@@ -503,6 +511,48 @@ impl FeatureType for WaterFeature {
                         return Ok(false);
                     }
                     y -= 1;
+                }
+            }
+        }
+
+        // Dry wadis (`level == NONE && body == DryBasin`): красим верхний
+        // поверхностный блок дна русла пятнами гравия/песка/грубой земли —
+        // та же формула пятен, что и в песочнице (`ab_water::resolved_bed_material`),
+        // поэтому `*_materials.png` показывает дно вади 1-в-1. Родной грунт
+        // остаётся в ~24 % клеток (`DRYBASIN_PATCH_THRESHOLD`).
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                let column = columns[k];
+                if column.level != WaterColumn::NONE
+                    || (column.body != WaterBody::DryBasin
+                        && column.kind != SurfaceKind::DryBasin)
+                {
+                    continue;
+                }
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                let Some(height) = context.height(HeightmapType::OceanFloorWg, x, z) else {
+                    continue;
+                };
+                let top = height - 1;
+                if top <= min_y || top >= max_y {
+                    continue;
+                }
+                let Some(material) = bed_material(noise_seed, x, z, &column)
+                    .and_then(|material| palette.material_state(material))
+                else {
+                    continue;
+                };
+                let pos = [x, top, z];
+                let Some(old) = context.block(pos) else {
+                    continue;
+                };
+                if old.block() == palette.bedrock || !palette.is_surface(old.block()) {
+                    continue;
+                }
+                if !context.set_block(pos, material, flags) {
+                    return Ok(false);
                 }
             }
         }
@@ -719,122 +769,15 @@ fn incoming_top(columns: &[WaterColumn; SIDE * SIDE], k: usize) -> i32 {
     top
 }
 
-/// ВВ2: хеш клетки решётки в `[0, 1)` (splitmix64 от `(seed, x, z)`).
-fn hash_unit(seed: u64, x: i32, z: i32) -> f64 {
-    let mut h = seed
-        ^ (i64::from(x) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (i64::from(z) as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    (h >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
-}
-
-fn smooth_step(t: f64) -> f64 {
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// ВВ2: гладкий 2D value-шум на решётке с шагом `scale` блоков.
-fn value_noise(seed: u64, x: f64, z: f64, scale: f64) -> f64 {
-    let fx = x / scale;
-    let fz = z / scale;
-    let ix = fx.floor();
-    let iz = fz.floor();
-    let tx = smooth_step(fx - ix);
-    let tz = smooth_step(fz - iz);
-    let ix = ix as i32;
-    let iz = iz as i32;
-    let a = hash_unit(seed, ix, iz);
-    let b = hash_unit(seed, ix + 1, iz);
-    let c = hash_unit(seed, ix, iz + 1);
-    let d = hash_unit(seed, ix + 1, iz + 1);
-    let top = a + (b - a) * tx;
-    let bottom = c + (d - c) * tx;
-    top + (bottom - top) * tz
-}
-
-/// ВВ2: fbm из двух октав, λ ≈ 8–12 блоков (вторая октава вдвое мельче).
-fn patch_noise(seed: u64, x: i32, z: i32) -> f64 {
-    let x = f64::from(x);
-    let z = f64::from(z);
-    value_noise(seed, x, z, PATCH_SCALE) * 0.65
-        + value_noise(seed ^ NOISE_OCTAVE, x, z, PATCH_SCALE * 0.5) * 0.35
-}
-
-/// ВВ2: материал пятна в точке при `patch_noise >= threshold`.
-fn patch_material(seed: u64, x: i32, z: i32, threshold: f64, rocky: bool) -> Option<BedMaterial> {
-    let cutoff = if rocky {
-        ROCKY_NATURAL_THRESHOLD
-    } else {
-        threshold
-    };
-    if patch_noise(seed, x, z) < cutoff {
-        return None;
-    }
-    let pick = value_noise(
-        seed ^ NOISE_MATERIAL,
-        f64::from(x),
-        f64::from(z),
-        PATCH_SCALE * 0.7,
-    );
-    Some(if rocky {
-        if pick < 0.65 {
-            BedMaterial::Gravel
-        } else {
-            BedMaterial::Sand
-        }
-    } else if pick < 0.33 {
-        BedMaterial::Clay
-    } else if pick < 0.72 {
-        BedMaterial::Sand
-    } else {
-        BedMaterial::Gravel
-    })
-}
-
-/// ВВ2: порожистое/горное русло, где гравий и галька преобладают.
-fn is_rocky(column: &WaterColumn) -> bool {
-    matches!(
-        column.flow,
-        FlowClass::Riffle
-            | FlowClass::Rapid
-            | FlowClass::Cascade
-            | FlowClass::FallTop
-            | FlowClass::Plunge
-    ) || matches!(column.bed_mat, BedMaterial::Gravel)
-}
-
-/// ВВ2: спецматериал, который сохраняет свою раскладку (болото, соль, туф).
-fn is_special_bed(column: &WaterColumn) -> bool {
-    matches!(
-        column.bed_mat,
-        BedMaterial::Mud | BedMaterial::Moss | BedMaterial::Tuff | BedMaterial::Salt
-    ) || matches!(
-        column.body,
-        WaterBody::Swamp | WaterBody::SaltLake | WaterBody::DryBasin | WaterBody::Crater
-    )
-}
-
-/// ВВ2: берег спецтипа, где материал кроет широко, но рвано.
-fn is_special_shore(column: &WaterColumn) -> bool {
-    matches!(
-        column.shore_mat,
-        BedMaterial::Mud | BedMaterial::Moss | BedMaterial::Tuff | BedMaterial::Salt
-    ) || matches!(
-        column.body,
-        WaterBody::Swamp | WaterBody::SaltLake | WaterBody::DryBasin | WaterBody::Crater
-    )
-}
-
 /// ВВ2: что положить на дно под нижним источником, `None` — оставить грунт.
+///
+/// Делегирует единой формуле [`crate::ab_water::resolved_bed_material`]:
+/// старицы получают глину при `patch_noise >= 0.35`, болото и соль —
+/// проплешины родного грунта (никаких 100 % ковров), вади — пятна
+/// гравия/песка/подмыва, подмытый берег (`Underwash`) не теряется
+/// фильтрами.
 fn bed_material(seed: u64, x: i32, z: i32, column: &WaterColumn) -> Option<BedMaterial> {
-    match column.bed_mat {
-        BedMaterial::None => None,
-        bed if is_special_bed(column) => Some(bed),
-        _ => patch_material(seed, x, z, BED_PATCH_THRESHOLD, is_rocky(column)),
-    }
+    crate::ab_water::resolved_bed_material(seed, x, z, column)
 }
 
 /// ВВ2: параметры для выбора материала герметизирующей стенки.
@@ -1021,9 +964,57 @@ pub fn biome_modifier() -> BiomeModifier {
     }
 }
 
+/// Убирает ванильный «водный шлак», который портит наши реки и озёра:
+/// случайные источники воды/лавы, поверхностные лавовые озёра и диски
+/// песка/гравия/глины (последние конфликтуют с собственной раскладкой
+/// материалов `litospherity:water`).
+///
+/// Один вызов `RemoveFeatures` на шаг генерации: у каждого списка свой шаг,
+/// чтобы удаление не задевало лишние шаги. `steps: []` означал бы «из всех
+/// шагов», но явные шаги читаются проще и не мешают модам, добавляющим те же
+/// фичи в другие шаги.
+pub fn remove_vanilla_water_junk_modifier() -> Vec<BiomeModifier> {
+    vec![
+        // `minecraft:spring_water` / `minecraft:spring_lava` — случайные
+        // ключи и лужи lava-источников в пещерах и на склонах.
+        BiomeModifier {
+            biomes: vec!["#minecraft:is_overworld".to_owned()],
+            operation: BiomeModifierOperation::RemoveFeatures {
+                features: vec![
+                    "minecraft:spring_water".to_owned(),
+                    "minecraft:spring_lava".to_owned(),
+                ],
+                steps: vec!["fluid_springs".to_owned()],
+            },
+        },
+        // `minecraft:lake_lava_surface` — поверхностные лавовые озёра.
+        BiomeModifier {
+            biomes: vec!["#minecraft:is_overworld".to_owned()],
+            operation: BiomeModifierOperation::RemoveFeatures {
+                features: vec!["minecraft:lake_lava_surface".to_owned()],
+                steps: vec!["lakes".to_owned()],
+            },
+        },
+        // Диски песка/гравия/глины: свою раскладку пятен делает
+        // `litospherity:water` (ВВ2), ванильные диски только ломают её.
+        BiomeModifier {
+            biomes: vec!["#minecraft:is_overworld".to_owned()],
+            operation: BiomeModifierOperation::RemoveFeatures {
+                features: vec![
+                    "minecraft:disk_sand".to_owned(),
+                    "minecraft:disk_gravel".to_owned(),
+                    "minecraft:disk_clay".to_owned(),
+                ],
+                steps: vec!["underground_ores".to_owned()],
+            },
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use litho_core::FlowClass;
 
     fn column(level: i32, kind: SurfaceKind, flow: FlowClass) -> WaterColumn {
         WaterColumn {
@@ -1128,7 +1119,7 @@ mod tests {
     #[test]
     fn is_rocky_ignores_cobble() {
         let cobble = river_column(BedMaterial::Cobble, FlowClass::Calm);
-        assert!(!is_rocky(&cobble));
+        assert!(!crate::ab_water::is_rocky_column(&cobble));
     }
 
     #[test]
@@ -1146,7 +1137,7 @@ mod tests {
     #[test]
     fn config_version_defaults_and_parses() {
         let empty = DatapackEntry { values: vec![] };
-        assert_eq!(parse_version(&empty).unwrap(), GenVersion::V1DevW);
+        assert_eq!(parse_version(&empty).unwrap(), GenVersion::V1DevW2);
 
         let explicit = DatapackEntry {
             values: vec![(
@@ -1290,18 +1281,13 @@ mod tests {
     }
 
     #[test]
-    fn vv2_special_materials_are_preserved() {
-        let cases = [
-            (
-                WaterBody::SaltLake,
-                SurfaceKind::SaltLake,
-                BedMaterial::Salt,
-            ),
-            (WaterBody::Swamp, SurfaceKind::Swamp, BedMaterial::Mud),
+    fn vv2_special_materials_are_preserved_with_gaps() {
+        // Кратер и термокарст всегда сохраняют свой материал: их раскладка
+        // не размывается пятнами.
+        for (body, kind, material) in [
             (WaterBody::Crater, SurfaceKind::Lake, BedMaterial::Tuff),
             (WaterBody::Thermokarst, SurfaceKind::Lake, BedMaterial::Mud),
-        ];
-        for (body, kind, material) in cases {
+        ] {
             let column = WaterColumn {
                 body,
                 bed_mat: material,
@@ -1314,6 +1300,55 @@ mod tests {
                 }
             }
         }
+        // Болото: никакого сплошного ковра — Mud с проплешинами родного
+        // грунта и глины (~20-25 % дна не покрыто мхом/ила).
+        let swamp = WaterColumn {
+            body: WaterBody::Swamp,
+            bed_mat: BedMaterial::Mud,
+            shore_mat: BedMaterial::Moss,
+            ..column(70, SurfaceKind::Swamp, FlowClass::Calm)
+        };
+        let (mut mud, mut clay, mut native) = (0_u32, 0_u32, 0_u32);
+        for x in -48..48 {
+            for z in -48..48 {
+                match bed_material(3, x, z, &swamp) {
+                    Some(BedMaterial::Mud) => mud += 1,
+                    Some(BedMaterial::Clay) => clay += 1,
+                    None => native += 1,
+                    other => panic!("swamp bed must not place {other:?}"),
+                }
+            }
+        }
+        let total = mud + clay + native;
+        assert!(mud > 0 && clay > 0 && native > 0, "swamp needs all three zones");
+        let native_share = f64::from(native + clay) / f64::from(total);
+        assert!(
+            (0.10..=0.45).contains(&native_share),
+            "swamp gaps {native_share} out of 10..45 %"
+        );
+        // Солёное озеро: соль с редкими проплешинами песка.
+        let salt = WaterColumn {
+            body: WaterBody::SaltLake,
+            bed_mat: BedMaterial::Salt,
+            shore_mat: BedMaterial::Salt,
+            ..column(70, SurfaceKind::SaltLake, FlowClass::Calm)
+        };
+        let (mut salt_cells, mut sand) = (0_u32, 0_u32);
+        for x in -48..48 {
+            for z in -48..48 {
+                match bed_material(3, x, z, &salt) {
+                    Some(BedMaterial::Salt) => salt_cells += 1,
+                    Some(BedMaterial::Sand) => sand += 1,
+                    other => panic!("salt lake bed must not place {other:?}"),
+                }
+            }
+        }
+        let total = salt_cells + sand;
+        let sand_share = f64::from(sand) / f64::from(total);
+        assert!(
+            (0.05..=0.40).contains(&sand_share),
+            "salt gaps {sand_share} out of 5..40 %"
+        );
         // Солёное озеро с гравием (котловина) тоже не теряет свой материал.
         let rocky_lake = WaterColumn {
             body: WaterBody::HighlandLake,
@@ -1329,6 +1364,89 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn vv2_oxbow_bed_is_clay_over_ground() {
+        // Старица: глина при `patch_noise >= 0.35`, иначе родной грунт.
+        let oxbow = WaterColumn {
+            body: WaterBody::Oxbow,
+            bed_mat: BedMaterial::None,
+            shore_mat: BedMaterial::Sand,
+            ..column(70, SurfaceKind::Lake, FlowClass::Calm)
+        };
+        let (mut clay, mut native) = (0_u32, 0_u32);
+        for x in -48..48 {
+            for z in -48..48 {
+                match bed_material(3, x, z, &oxbow) {
+                    Some(BedMaterial::Clay) => clay += 1,
+                    None => native += 1,
+                    other => panic!("oxbow bed must not place {other:?}"),
+                }
+            }
+        }
+        assert!(clay > 0 && native > 0, "oxbow needs clay patches and ground");
+        let clay_share = f64::from(clay) / f64::from(clay + native);
+        assert!(
+            (0.30..=0.80).contains(&clay_share),
+            "oxbow clay share {clay_share} out of 30..80 %"
+        );
+    }
+
+    #[test]
+    fn vv2_underwash_survives_the_patch_filters() {
+        // Подмытый яр не теряется: и дно, и берег красятся `coarse_dirt`.
+        let underwash = WaterColumn {
+            body: WaterBody::River,
+            bed_mat: BedMaterial::Underwash,
+            shore_mat: BedMaterial::Underwash,
+            ..column(70, SurfaceKind::River, FlowClass::Calm)
+        };
+        for x in -12..12 {
+            for z in -12..12 {
+                assert_eq!(bed_material(3, x, z, &underwash), Some(BedMaterial::Underwash));
+            }
+        }
+        assert!(is_special_shore(&underwash));
+        // Порог спецматериала на берегу подняли: 0.38/0.58.
+        assert!((SPECIAL_SHORE_THRESHOLD - 0.38).abs() < 1e-9);
+        assert!((SPECIAL_SHORE_TOP_THRESHOLD - 0.58).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vv2_dry_wadi_bed_is_patchy_and_shore_is_sand() {
+        // Сухое вади: пятна гравия/песка/подмыва, ~24 % родного грунта,
+        // берег — всегда песок.
+        let wadi = WaterColumn {
+            body: WaterBody::DryBasin,
+            bed_mat: BedMaterial::Gravel,
+            shore_mat: BedMaterial::Sand,
+            ..column(70, SurfaceKind::DryBasin, FlowClass::Calm)
+        };
+        let (mut patched, mut native) = (0_u32, 0_u32);
+        for x in -48..48 {
+            for z in -48..48 {
+                match bed_material(3, x, z, &wadi) {
+                    Some(
+                        BedMaterial::Gravel
+                        | BedMaterial::Sand
+                        | BedMaterial::Underwash,
+                    ) => patched += 1,
+                    None => native += 1,
+                    other => panic!("wadi bed must not place {other:?}"),
+                }
+            }
+        }
+        assert!(patched > 0 && native > 0);
+        let native_share = f64::from(native) / f64::from(patched + native);
+        assert!(
+            (0.10..=0.45).contains(&native_share),
+            "wadi native share {native_share} out of 10..45 %"
+        );
+        assert_eq!(
+            crate::ab_water::resolved_shore_material(3, 7, -9, &wadi, false),
+            Some(BedMaterial::Sand)
+        );
     }
 
     #[test]

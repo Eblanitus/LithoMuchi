@@ -318,9 +318,19 @@ pub fn w_corridor_l(params: &Params, core_l: f64) -> f64 {
     if !params.version.is_water_update() {
         return 0.0;
     }
+    if params.version.is_w2() {
+        return w2_corridor_l(params, core_l);
+    }
     let w = &params.water;
     let fp = w.floodplain_w.iter().copied().fold(0.0_f64, f64::max);
     (1.0 + fp) * core_l + 2.0 / params.block.l_blocks + w.wall_reach_blocks / params.block.l_blocks
+}
+
+/// W2 (`v1-dev-w2`): ограниченный радиус влияния долины, пропорциональный
+/// ширине русла. Не даёт запросу и сборке высоты платить за всю плиту.
+pub fn w2_corridor_l(params: &Params, core_l: f64) -> f64 {
+    params.water.w2_reach_w * core_l
+        + params.water.w2_reach_extra_blocks / params.block.l_blocks
 }
 
 /// Верхняя граница радиуса общего запроса по параметрам, ещё до построения
@@ -359,6 +369,10 @@ pub struct ChannelNetwork {
     /// ВО1-2 (6.5): `R_wall` и 2 блока береговой полосы в L.
     w_wall_reach_l: f64,
     w_shore_l: f64,
+    /// W2: ограниченный радиус долины и признак эксперимента.
+    w2: bool,
+    w2_reach_w: f64,
+    w2_reach_extra_l: f64,
 }
 
 /// ВО8: строит вади (сухие русла) в сухих зонах (R ≥ 2).
@@ -534,6 +548,9 @@ impl ChannelNetwork {
     /// ВО1-2 (6.5): ширина коридора W вокруг оси в L (ядро + береговая
     /// полоса + пойма + дальность склона). Ноль — версия без W.
     fn w_corridor_l(&self, core_l: f64, bank_bend: f64) -> f64 {
+        if self.w2 {
+            return self.w2_reach_w * core_l + self.w2_reach_extra_l;
+        }
         if self.w_corridor_k <= 0.0 {
             return 0.0;
         }
@@ -594,11 +611,80 @@ impl ChannelNetwork {
                 }
             }
         }
+        // W2: полный водосбор узла (клеток стока) — новый исток начинается
+        // только с достаточного водосбора; уже начатые реки и Handoff не рвём.
+        let total_upstream = if params.version.is_w2() {
+            let n = nodes.len();
+            let mut indegree = vec![0_usize; n];
+            for flow in runoff.nodes() {
+                if let Some(down) = flow.downstream
+                    && down < n
+                {
+                    indegree[down] += 1;
+                }
+            }
+            let mut queue = std::collections::VecDeque::new();
+            for (k, &deg) in indegree.iter().enumerate() {
+                if deg == 0 {
+                    queue.push_back(k);
+                }
+            }
+            let mut count = vec![1_usize; n];
+            while let Some(k) = queue.pop_front() {
+                if let Some(down) = runoff.nodes()[k].downstream
+                    && down < n
+                {
+                    count[down] += count[k];
+                    indegree[down] -= 1;
+                    if indegree[down] == 0 {
+                        queue.push_back(down);
+                    }
+                }
+            }
+            count
+        } else {
+            Vec::new()
+        };
+        let min_catchment = params.water.w2_min_source_catchment.max(1);
+        let mut promoted = vec![false; nodes.len()];
+        if params.version.is_w2() {
+            for k in 0..nodes.len() {
+                if !active[k] || upstream[k] != 0 || total_upstream[k] >= min_catchment {
+                    continue;
+                }
+                let mut cur = k;
+                let mut guard = 0;
+                while guard <= nodes.len() {
+                    guard += 1;
+                    if total_upstream[cur] >= min_catchment {
+                        promoted[cur] = true;
+                        break;
+                    }
+                    let Some(down) = runoff.nodes()[cur].downstream else {
+                        break;
+                    };
+                    if down >= nodes.len() || !active[down] {
+                        break;
+                    }
+                    cur = down;
+                }
+            }
+        }
         let mut segments = Vec::new();
         let mut reaches = Vec::new();
         let meander_seed = subseed(seed, SALT_CHANNEL_MEANDER);
         for head in 0..nodes.len() {
-            if !active[head] || upstream[head] == 1 {
+            if !active[head] {
+                continue;
+            }
+            if params.version.is_w2() {
+                if upstream[head] == 0 && total_upstream[head] < min_catchment {
+                    continue;
+                }
+                if upstream[head] == 1 && !promoted[head] {
+                    continue;
+                }
+            } else if upstream[head] == 1 {
                 continue;
             }
             let mut chain = vec![head];
@@ -667,6 +753,9 @@ impl ChannelNetwork {
                 && nodes[head].depression.is_none()
             {
                 taper_head_w(&mut meandered, params);
+            }
+            if params.version.is_w2() {
+                narrow_steep_w2(&mut meandered, params);
             }
             assign_mirror(&mut meandered, plain, params);
             let first_segment = segments.len();
@@ -756,12 +845,16 @@ impl ChannelNetwork {
             // ВО1-2 (6.5): W держит долину до поймы и склона, а не только до
             // pre-fill `valley_l`: корзины обязаны накрывать весь коридор.
             let w_corridor = |p: ChannelPoint| crate::channel::w_corridor_l(params, p.core_l);
-            let radius = end_influence(segment.a)
-                .max(end_influence(segment.b))
-                .max(gallery_radius(segment.a))
-                .max(gallery_radius(segment.b))
-                .max(w_corridor(segment.a))
-                .max(w_corridor(segment.b));
+            let radius = if params.version.is_w2() {
+                w_corridor(segment.a).max(w_corridor(segment.b))
+            } else {
+                end_influence(segment.a)
+                    .max(end_influence(segment.b))
+                    .max(gallery_radius(segment.a))
+                    .max(gallery_radius(segment.b))
+                    .max(w_corridor(segment.a))
+                    .max(w_corridor(segment.b))
+            };
             max_valley_l = max_valley_l.max(radius);
             let min_x = segment.a.point.x.min(segment.b.point.x) - radius;
             let max_x = segment.a.point.x.max(segment.b.point.x) + radius;
@@ -791,6 +884,9 @@ impl ChannelNetwork {
             w_corridor_k,
             w_wall_reach_l,
             w_shore_l,
+            w2: params.version.is_w2(),
+            w2_reach_w: params.water.w2_reach_w,
+            w2_reach_extra_l: params.water.w2_reach_extra_blocks / params.block.l_blocks,
         };
         net.check()?;
         Ok(net)
@@ -956,11 +1052,14 @@ impl ChannelNetwork {
         let cross = ab.x * (point.z - segment.a.point.z) - ab.z * (point.x - segment.a.point.x);
         let side = if cross < 0.0 { 1.0 } else { -1.0 };
         // ВО1-2 (6.5): у W влияние шире — пойма и склон долины.
-        let influence_l = at
-            .valley_l
-            .max(at.core_l + fade)
-            .max(gallery_l)
-            .max(self.w_corridor_l(at.core_l, at.bend * side));
+        let influence_l = if self.w2 {
+            self.w_corridor_l(at.core_l, at.bend * side)
+        } else {
+            at.valley_l
+                .max(at.core_l + fade)
+                .max(gallery_l)
+                .max(self.w_corridor_l(at.core_l, at.bend * side))
+        };
         if distance_l > influence_l {
             return None;
         }
@@ -1223,6 +1322,26 @@ fn taper_head_w(points: &mut [ChannelPoint], params: &Params) {
         p.core_l = lerp(min_core_l.min(p.core_l), p.core_l, t).max(1e-5);
         p.valley_l = p.valley_l.max(p.core_l);
         p.depth_blocks = lerp(1.0_f64.min(p.depth_blocks), p.depth_blocks, t).max(1.0);
+    }
+}
+
+/// W2 (`v1-dev-w2`): на крутых склонах плавно сужает ширину и глубину русла
+/// вплоть до `w2_steep_core_blocks`; на равнинах не меняет.
+fn narrow_steep_w2(points: &mut [ChannelPoint], params: &Params) {
+    let l = params.block.l_blocks;
+    let steep_core_l = (params.water.w2_steep_core_blocks / l).max(1.0 / l);
+    let lo = 0.5 / 16.0;
+    let hi = 1.0 / 16.0;
+    for p in points.iter_mut() {
+        let slope_blocks = p.slope_km_l * 1000.0 / l;
+        let t = smoothstep(lo, hi, slope_blocks);
+        if t <= 0.0 {
+            continue;
+        }
+        let target = p.core_l.min(steep_core_l);
+        p.core_l = lerp(p.core_l, target, t).max(1.0 / l);
+        p.depth_blocks = lerp(p.depth_blocks, p.depth_blocks.min(2.0).max(1.0), t).max(1.0);
+        p.valley_l = p.valley_l.max(p.core_l);
     }
 }
 

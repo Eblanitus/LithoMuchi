@@ -169,7 +169,16 @@ impl FeatureType for WaterFloraFeature {
             for i in 0..SIDE {
                 let x = x0 - 1 + i as i32;
                 let z = z0 - 1 + j as i32;
-                columns[j * SIDE + i] = generator.water_column(f64::from(x), f64::from(z));
+                // Активная гидрология: при `AB_TEST_ACTIVE` — единый
+                // бесшовный движок `ab_water`, иначе — старый генератор.
+                columns[j * SIDE + i] = crate::ab_water::active_water_column(
+                    seed,
+                    mode,
+                    version,
+                    generator.as_ref(),
+                    x,
+                    z,
+                );
             }
         }
         if !columns_have_water(&columns) {
@@ -719,7 +728,7 @@ mod tests {
     #[test]
     fn parse_version_rejects_unknown_and_v1() {
         let empty = DatapackEntry { values: vec![] };
-        assert_eq!(parse_version(&empty), Ok(GenVersion::V1DevW));
+        assert_eq!(parse_version(&empty), Ok(GenVersion::V1DevW2));
 
         let entry = DatapackEntry {
             values: vec![(

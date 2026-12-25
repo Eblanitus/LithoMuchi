@@ -5,12 +5,15 @@
 //! `litospherity:water_cave_buffer`, the `litospherity:water` feature type
 //! (I-3 `#21364`), plus the `/litospherity` informational server command.
 
+pub mod ab_water;
 pub mod canyon;
 pub mod cave;
 pub mod density;
 pub mod flora;
 pub mod json;
 pub mod registry;
+pub mod vanilla_noise_core;
+pub mod vanilla_terrain;
 pub mod water;
 
 use litho_core::{Mode, Params};
@@ -74,6 +77,14 @@ impl Hooks for LitospherityMod {
         registrar
             .declare_biome_modifier("water", water::biome_modifier())
             .expect("litospherity:water biome modifier");
+        for (step, modifier) in water::remove_vanilla_water_junk_modifier()
+            .into_iter()
+            .enumerate()
+        {
+            registrar
+                .declare_biome_modifier(&format!("remove_vanilla_water_junk_{step}"), modifier)
+                .expect("litospherity:remove_vanilla_water_junk biome modifier");
+        }
         let flora = flora::WaterFloraFeature::resolve(|id| registrar.block_key(id));
         registrar.register_feature_type(flora::FEATURE_NAME, flora::config_fields(), flora);
         registrar
@@ -107,14 +118,14 @@ mod tests {
     fn info_line_contains_version_and_hashes() {
         let line = info_line();
         assert!(line.contains(MOD_VERSION), "{line}");
-        assert!(line.contains(GenVersion::V1DevW.as_str()), "{line}");
+        assert!(line.contains(GenVersion::V1DevW2.as_str()), "{line}");
         let gp = format!(
             "{:016x}",
-            Params::defaults(GenVersion::V1DevW, Mode::Gameplay).params_hash()
+            Params::defaults(GenVersion::V1DevW2, Mode::Gameplay).params_hash()
         );
         let sc = format!(
             "{:016x}",
-            Params::defaults(GenVersion::V1DevW, Mode::Scientific).params_hash()
+            Params::defaults(GenVersion::V1DevW2, Mode::Scientific).params_hash()
         );
         assert!(line.contains(&gp), "{line}");
         assert!(line.contains(&sc), "{line}");

@@ -312,6 +312,13 @@ class HmodResourcesTest(unittest.TestCase):
             wrapped = water_cave_buffer_density({"type": "minecraft:add"}, "gameplay", "v1-dev-w")
             self.assertEqual(wrapped["type"], "minecraft:max")
             self.assertEqual(wrapped["left"], {"type": "minecraft:add"})
+            # W2 использует тот же буфер: без него ванильные аквайферы
+            # заливают сухие колонки, срезанные ниже моря.
+            wrapped_w2 = water_cave_buffer_density(
+                {"type": "minecraft:add"}, "gameplay", "v1-dev-w2"
+            )
+            self.assertEqual(wrapped_w2["type"], "minecraft:max")
+            self.assertEqual(wrapped_w2["right"]["version"], "v1-dev-w2")
             plain = {"type": "minecraft:add"}
             self.assertIs(water_cave_buffer_density(plain, "gameplay", "v1-dev-r2"), plain)
 

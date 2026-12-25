@@ -14,7 +14,7 @@ use mod_api::{
     DatapackField, DatapackFieldKind, DatapackValue, FeatureContext, FeatureError, FeatureType,
 };
 
-use crate::density::{DEFAULT_VERSION, cached_water_cave_band};
+use crate::density::{DEFAULT_VERSION, cached_water_cave_band_active};
 use crate::registry::{chunk_belongs_to_litospherity, generator_for, is_litospherity_world};
 
 /// Registered feature type name (`litospherity:canyon`).
@@ -259,6 +259,7 @@ fn intersects_river_buffer(
     generator: &litho_core::Generator,
     seed: i64,
     mode: Mode,
+    version: GenVersion,
 ) -> bool {
     let last = plan.waypoints.len().saturating_sub(1);
     for (i, wp) in plan.waypoints.iter().enumerate() {
@@ -276,7 +277,9 @@ fn intersects_river_buffer(
             (cx, cz.saturating_add(side)),
             (cx, cz.saturating_sub(side)),
         ] {
-            if let Some((lo, _hi)) = cached_water_cave_band(generator, seed, px, pz, mode)
+            // Активная гидрология: полоса — из `ab_water`, если включён.
+            if let Some((lo, _hi)) =
+                cached_water_cave_band_active(generator, seed, mode, version, px, pz)
                 && top_y >= lo
             {
                 return true;
@@ -352,7 +355,7 @@ impl FeatureType for CanyonFeature {
                 if plan.max_x < x0 || plan.min_x > x1 || plan.max_z < z0 || plan.min_z > z1 {
                     continue;
                 }
-                if intersects_river_buffer(&plan, &generator, seed, mode) {
+                if intersects_river_buffer(&plan, &generator, seed, mode, version) {
                     continue;
                 }
 
@@ -471,7 +474,8 @@ mod tests {
                     // Same chunk must produce identical waypoints.
                     let plan2 = build_canyon_plan(seed, cx, cz).unwrap();
                     assert_eq!(plan.waypoints.len(), plan2.waypoints.len());
-                    if intersects_river_buffer(&plan, &g, seed, Mode::Gameplay) {
+                    if intersects_river_buffer(&plan, &g, seed, Mode::Gameplay, GenVersion::V1DevW)
+                    {
                         cancelled += 1;
                     } else {
                         kept += 1;
