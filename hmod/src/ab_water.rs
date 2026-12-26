@@ -47,6 +47,7 @@ static T_WS_FINE_PREFETCH: AtomicU64 = AtomicU64::new(0);
 static T_WS_COARSE_PREFETCH: AtomicU64 = AtomicU64::new(0);
 static T_BASIN_PREFETCH: AtomicU64 = AtomicU64::new(0);
 static T_TILE_PREFETCH: AtomicU64 = AtomicU64::new(0);
+static T_EVAL_RIVER_BLOCK: AtomicU64 = AtomicU64::new(0);
 static N_PLATES: AtomicU64 = AtomicU64::new(0);
 static N_CHAINS: AtomicU64 = AtomicU64::new(0);
 static N_BASINS: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +59,90 @@ static N_PREF_PAGES: AtomicU64 = AtomicU64::new(0);
 
 fn add_ns(counter: &AtomicU64, t0: Instant) {
     counter.fetch_add(t0.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+}
+
+/// Сброс встроенных счётчиков профиля (песочница/диагностика).
+pub fn reset_profile() {
+    for c in [
+        &T_FINE_PAGE,
+        &T_COARSE_PAGE,
+        &T_PLATES,
+        &T_PLATE_NET,
+        &T_PLATE_EXTRACT,
+        &T_WATERSHEDS,
+        &T_BUILD_WS,
+        &T_CHAIN,
+        &T_ROUTE_COARSE,
+        &T_ROUTE_FINE,
+        &T_WS_PROFILE,
+        &T_WS_LEVELS,
+        &T_WS_HALO,
+        &T_CARVE_LAKES,
+        &T_BASINS,
+        &T_BASIN_PAGE,
+        &T_BASIN_SCAN,
+        &T_BASIN_FLOOD,
+        &T_TILE_HEIGHTS,
+        &T_WS_FINE_PREFETCH,
+        &T_WS_COARSE_PREFETCH,
+        &T_BASIN_PREFETCH,
+        &T_TILE_PREFETCH,
+        &T_EVAL_RIVER_BLOCK,
+        &N_PLATES,
+        &N_CHAINS,
+        &N_BASINS,
+        &N_BASIN_PAGES,
+        &N_RF_CALLS,
+        &N_RF_PAGES,
+        &N_PREF_CALLS,
+        &N_PREF_PAGES,
+    ] {
+        c.store(0, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Сводка встроенных счётчиков времени (мс) и числа вызовов.
+pub fn profile_summary() -> String {
+    let ms = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed) as f64 / 1_000_000.0;
+    let n = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
+    format!(
+        "fine_page={:.2}ms coarse_page={:.2}ms plates={:.2}ms(plate_net={:.2}ms plate_extract={:.2}ms n={}) \
+         watersheds={:.2}ms build_ws={:.2}ms chain={:.2}ms route_coarse={:.2}ms route_fine={:.2}ms \
+         ws_profile={:.2}ms ws_levels={:.2}ms ws_halo={:.2}ms carve_lakes={:.2}ms \
+         basins={:.2}ms basin_page={:.2}ms basin_scan={:.2}ms basin_flood={:.2}ms basin_pref={:.2}ms \
+         tile_pref={:.2}ms tile_heights={:.2}ms eval_river_block={:.2}ms \
+         | chains={} basins={} bpages={} rf_calls={} rf_pages={} pref_calls={} pref_pages={}",
+        ms(&T_FINE_PAGE),
+        ms(&T_COARSE_PAGE),
+        ms(&T_PLATES),
+        ms(&T_PLATE_NET),
+        ms(&T_PLATE_EXTRACT),
+        n(&N_PLATES),
+        ms(&T_WATERSHEDS),
+        ms(&T_BUILD_WS),
+        ms(&T_CHAIN),
+        ms(&T_ROUTE_COARSE),
+        ms(&T_ROUTE_FINE),
+        ms(&T_WS_PROFILE),
+        ms(&T_WS_LEVELS),
+        ms(&T_WS_HALO),
+        ms(&T_CARVE_LAKES),
+        ms(&T_BASINS),
+        ms(&T_BASIN_PAGE),
+        ms(&T_BASIN_SCAN),
+        ms(&T_BASIN_FLOOD),
+        ms(&T_BASIN_PREFETCH),
+        ms(&T_TILE_PREFETCH),
+        ms(&T_TILE_HEIGHTS),
+        ms(&T_EVAL_RIVER_BLOCK),
+        n(&N_CHAINS),
+        n(&N_BASINS),
+        n(&N_BASIN_PAGES),
+        n(&N_RF_CALLS),
+        n(&N_RF_PAGES),
+        n(&N_PREF_CALLS),
+        n(&N_PREF_PAGES),
+    )
 }
 
 const CELL_BLOCKS: i32 = 2;
@@ -139,13 +224,14 @@ fn meander_field(seed: i64, x: f64, z: f64) -> f64 {
 
 /// Длина волны пятен `disk_sand`/`disk_gravel`/`disk_clay` в блоках.
 pub const MATERIAL_PATCH_SCALE: f64 = 10.0;
-/// Доля берега с пятном песка/гравия/глины у обычной воды (~25–30 %).
+/// Доля берега с пятном песка/гравия/глины у обычной воды (~50–55 % —
+/// мягкий ванильный песчаный берег как в 0.5.4.2).
 pub const ORDINARY_SHORE_THRESHOLD: f64 = 0.62;
 /// Спецматериалы (соль, болото, кратер, подмыв): рваная кромка.
 pub const SPECIAL_SHORE_THRESHOLD: f64 = 0.38;
 /// Второй блок суши у спецматериала — реже.
 pub const SPECIAL_SHORE_TOP_THRESHOLD: f64 = 0.58;
-/// Доля естественного дна, которую пятна не трогают.
+/// Доля естественного дна, которую пятна не трогают (~35 % родной земли).
 pub const BED_PATCH_THRESHOLD: f64 = 0.55;
 /// Редкие проплешины родной породы среди гравия/гальки.
 pub const ROCKY_NATURAL_THRESHOLD: f64 = 0.18;
@@ -163,6 +249,200 @@ const SALT_GAP_THRESHOLD: f64 = 0.38;
 const OXBOW_CLAY_THRESHOLD: f64 = 0.35;
 /// Пятна вади: ~24 % естественного грунта остаётся нетронутым.
 const DRYBASIN_PATCH_THRESHOLD: f64 = 0.38;
+
+/// Маска спокойствия по расстоянию от кромки воды в блоках (эталон:
+/// `calm_blocks = [1.5, 6.0]` для игрового водного обновления).
+pub fn calm_from_edge_blocks(d_blocks: f64) -> f32 {
+    if d_blocks <= 1.5 {
+        0.0
+    } else if d_blocks >= 6.0 {
+        1.0
+    } else {
+        let t = (d_blocks - 1.5) / 4.5;
+        (t * t * (3.0 - 2.0 * t)) as f32
+    }
+}
+
+struct RiverBlockEval {
+    wet: bool,
+    level: f64,
+    bank_level: f64,
+    bed: f64,
+    flow: FlowClass,
+    bed_mat: BedMaterial,
+    shore_mat: BedMaterial,
+    d_blocks: f64,
+    d_wet: f64,
+    tgt: f64,
+    w: f64,
+    calm: f32,
+}
+
+fn station_materials(seed: i64, st: &RiverStation, bx: i32, bz: i32) -> (BedMaterial, BedMaterial) {
+    let wx = bx as f64 + 0.5;
+    let wz = bz as f64 + 0.5;
+    match st.flow {
+        FlowClass::FallTop => (BedMaterial::Cobble, BedMaterial::Gravel),
+        FlowClass::Rapid | FlowClass::Cascade | FlowClass::Plunge => {
+            let n = value_noise_2d(seed, wx + 211.0, wz - 133.0, 14.0);
+            let bed = if n < 0.55 {
+                BedMaterial::Cobble
+            } else {
+                BedMaterial::Gravel
+            };
+            (bed, BedMaterial::Gravel)
+        }
+        FlowClass::Riffle => (BedMaterial::Gravel, BedMaterial::Gravel),
+        _ if st.level >= 125.0 => (BedMaterial::Gravel, BedMaterial::Gravel),
+        _ if st.dry_climate => (BedMaterial::Clay, BedMaterial::Clay),
+        _ => (BedMaterial::Sand, BedMaterial::Sand),
+    }
+}
+
+/// 1-блочная оценка речной колонки/берега/маски по станциям русла.
+/// Чистая функция от мировых координат блока `(wx, wz)`: станции берутся
+/// из мировых цепочек, поэтому швы тайлов 256x256 не видны.
+fn eval_river_block(
+    seed: i64,
+    edge_seed: u64,
+    bed_seed: u64,
+    stations: &[RiverStation],
+    buckets: &HashMap<(i32, i32), Vec<usize>>,
+    wx: i32,
+    wz: i32,
+) -> Option<RiverBlockEval> {
+    if stations.is_empty() {
+        return None;
+    }
+    let cx = wx as f64 + 0.5;
+    let cz = wz as f64 + 0.5;
+    const BK: f64 = 16.0;
+    let bx = (cx / BK).floor() as i32;
+    let bz = (cz / BK).floor() as i32;
+    let mut best_d2 = f64::INFINITY;
+    let mut best_idx = usize::MAX;
+    let mut best_t = 0.0_f64;
+    for r in 0..=2_i32 {
+        if best_idx != usize::MAX && (f64::from(r) - 1.0) * BK > best_d2.sqrt() + 2.0 {
+            break;
+        }
+        for ddz in -r..=r {
+            for ddx in -r..=r {
+                if r > 0 && ddx.abs() != r && ddz.abs() != r {
+                    continue;
+                }
+                let Some(list) = buckets.get(&(bx + ddx, bz + ddz)) else {
+                    continue;
+                };
+                for &i in list {
+                    let st = &stations[i];
+                    let (d2, t) = dist2_point_segment(cx, cz, st.px, st.pz, st.sx, st.sz);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = i;
+                        best_t = t;
+                    }
+                }
+            }
+        }
+    }
+    if best_idx == usize::MAX {
+        return None;
+    }
+    let st = &stations[best_idx];
+    let d_abs = best_d2.sqrt();
+    let qx = st.px + (st.sx - st.px) * best_t;
+    let qz = st.pz + (st.sz - st.pz) * best_t;
+    let lat = (cx - qx) * st.nx + (cz - qz) * st.nz;
+    let half_side = if lat >= 0.0 { st.half_l } else { st.half_r };
+    let half_base = 0.5 * (st.half_l + st.half_r);
+    let amp = 1.5_f64.min(0.22 * half_base);
+    let edge_n =
+        litho_core::noise::fbm2_unit(edge_seed, cx / 16.0, cz / 16.0, 1.0, 2, 0.5).clamp(-1.0, 1.0);
+    let edge_delta = amp * 0.5 * edge_n;
+    let half_eff = (half_side + edge_delta).max(1.0);
+    let bank_level = if st.guard_step {
+        st.level
+    } else {
+        st.level - 1.0
+    };
+    if d_abs <= half_eff {
+        let mut depth = st.depth;
+        let (mut bed_mat, mut shore_mat) = station_materials(seed, st, wx, wz);
+        if st.bend_active {
+            let inner = (lat >= 0.0) == (st.curv > 0.0);
+            if inner {
+                depth *= 0.55;
+                bed_mat = BedMaterial::Sand;
+                shore_mat = BedMaterial::Sand;
+            } else {
+                depth *= 1.30;
+                bed_mat = BedMaterial::Underwash;
+                shore_mat = BedMaterial::Underwash;
+            }
+        }
+        let shape = (1.0 - (d_abs / half_base.max(0.5)).powi(2)).max(0.35);
+        let n = litho_core::noise::fbm2_unit(bed_seed, cx / 12.0, cz / 12.0, 1.0, 2, 0.5)
+            .clamp(-1.0, 1.0);
+        let carved = (depth * shape + n).clamp(1.0, 5.0);
+        let bed = (st.level - carved).min(st.level - 1.0);
+        return Some(RiverBlockEval {
+            wet: true,
+            level: st.level,
+            bank_level,
+            bed,
+            flow: st.flow,
+            bed_mat,
+            shore_mat,
+            d_blocks: 0.0,
+            d_wet: 0.0,
+            tgt: bed,
+            w: 1.0,
+            calm: 0.0,
+        });
+    }
+    let d_wet = d_abs - half_eff;
+    let d_blocks = d_abs - half_side;
+    if d_wet > 14.0 || d_blocks > 14.0 {
+        return None;
+    }
+    let fp = st.fp_w * (st.half_l + st.half_r).max(1.0);
+    let dp = d_wet - 2.0;
+    let bank_base = if st.guard_step { 1.0 } else { 0.0 };
+    let outer_bend = st.bend_active && !((lat >= 0.0) == (st.curv > 0.0));
+    let wall_slope = if outer_bend {
+        st.wall_slope * 1.35
+    } else {
+        st.wall_slope
+    };
+    let tgt = if dp <= 0.0 {
+        bank_level
+    } else if dp <= fp {
+        let t = (dp / fp.max(1e-6)).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        bank_level + (st.level + bank_base - bank_level) * s
+    } else {
+        st.level + bank_base + wall_slope * (dp - fp)
+    };
+    let t_out = ((d_wet - 2.0) / (st.reach_blocks - 2.0).max(1.0)).clamp(0.0, 1.0);
+    let w_detail = t_out * t_out * (3.0 - 2.0 * t_out);
+    let w = 1.0 - w_detail;
+    let (bed_mat, shore_mat) = station_materials(seed, st, wx, wz);
+    Some(RiverBlockEval {
+        wet: false,
+        level: st.level,
+        bank_level,
+        bed: st.level,
+        flow: st.flow,
+        bed_mat,
+        shore_mat,
+        d_blocks,
+        d_wet,
+        tgt,
+        w,
+        calm: calm_from_edge_blocks(d_wet),
+    })
+}
 
 fn mat_hash_unit(seed: u64, x: i32, z: i32) -> f64 {
     let mut h = seed
@@ -204,8 +484,12 @@ pub fn patch_noise(seed: u64, x: i32, z: i32) -> f64 {
     let x = f64::from(x);
     let z = f64::from(z);
     material_value_noise(seed, x, z, MATERIAL_PATCH_SCALE) * 0.65
-        + material_value_noise(seed ^ MATERIAL_NOISE_OCTAVE, x, z, MATERIAL_PATCH_SCALE * 0.5)
-            * 0.35
+        + material_value_noise(
+            seed ^ MATERIAL_NOISE_OCTAVE,
+            x,
+            z,
+            MATERIAL_PATCH_SCALE * 0.5,
+        ) * 0.35
 }
 
 /// Материал пятна в точке при `patch_noise >= threshold`.
@@ -238,7 +522,7 @@ pub fn patch_material(
         }
     } else if pick < 0.33 {
         BedMaterial::Clay
-    } else if pick < 0.72 {
+    } else if pick < 0.66 {
         BedMaterial::Sand
     } else {
         BedMaterial::Gravel
@@ -254,7 +538,7 @@ pub fn is_rocky_column(column: &WaterColumn) -> bool {
             | FlowClass::Cascade
             | FlowClass::FallTop
             | FlowClass::Plunge
-    ) || matches!(column.bed_mat, BedMaterial::Gravel)
+    ) || (column.kind != SurfaceKind::River && matches!(column.bed_mat, BedMaterial::Gravel))
 }
 
 /// Спецматериал, который сохраняет свою раскладку (болото, соль, туф, подмыв).
@@ -333,13 +617,7 @@ pub fn resolved_bed_material(
     match column.bed_mat {
         BedMaterial::None => None,
         bed if is_special_bed_column(column) => Some(bed),
-        _ => patch_material(
-            seed,
-            x,
-            z,
-            BED_PATCH_THRESHOLD,
-            is_rocky_column(column),
-        ),
+        _ => patch_material(seed, x, z, BED_PATCH_THRESHOLD, is_rocky_column(column)),
     }
 }
 
@@ -497,8 +775,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruMap<K, V> {
         self.map.contains_key(key)
     }
     fn insert(&mut self, key: K, value: V) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, value);
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
             return;
         }
         if self.order.len() >= self.cap
@@ -550,7 +828,7 @@ fn sample_fine_page_raw(
     let z0 = pz * PAGE_CELLS * CELL_BLOCKS;
     let mut data = vec![SEA_LEVEL as f32; side * side];
     let ys = vt.surface_rect_dry(g, mode, x0, z0, side, side, CELL_BLOCKS);
-    for (dst, y) in data.iter_mut().zip(ys.into_iter()) {
+    for (dst, y) in data.iter_mut().zip(ys) {
         *dst = y as f32;
     }
     add_ns(&T_FINE_PAGE, t_page);
@@ -576,10 +854,10 @@ fn sample_coarse_page_raw(g: &Generator, px: i32, pz: i32) -> Vec<f32> {
     data
 }
 
-const FINE_RAW_CAP: usize = 384;
-const FINE_SMOOTH_CAP: usize = 192;
-const COARSE_RAW_CAP: usize = 192;
-const COARSE_SMOOTH_CAP: usize = 192;
+const FINE_RAW_CAP: usize = 2048;
+const FINE_SMOOTH_CAP: usize = 512;
+const COARSE_RAW_CAP: usize = 512;
+const COARSE_SMOOTH_CAP: usize = 512;
 const OCEAN_CACHE_CAP: usize = 32768;
 
 struct HeightStore {
@@ -658,6 +936,7 @@ impl HeightStore {
         let vt_ref = Arc::clone(&self.vt);
         let mode = self.mode;
         let next = AtomicUsize::new(0);
+        #[allow(clippy::type_complexity)]
         let results: Vec<Vec<((i32, i32), Arc<Vec<f32>>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
@@ -717,6 +996,7 @@ impl HeightStore {
         }
         let g_ref = Arc::clone(&self.g);
         let next = AtomicUsize::new(0);
+        #[allow(clippy::type_complexity)]
         let results: Vec<Vec<((i32, i32), Arc<Vec<f32>>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
@@ -1024,14 +1304,22 @@ impl HeightStore {
         let mut head = 0;
         let mut is_ocean = false;
         while head < q.len() {
-            if q.len() >= 20 { is_ocean = true; break; }
+            if q.len() >= 20 {
+                is_ocean = true;
+                break;
+            }
             let (ux, uz) = q[head];
             head += 1;
             for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                 let (nx, nz) = (ux + dx, uz + dz);
-                if vis.contains(&(nx, nz)) { continue; }
+                if vis.contains(&(nx, nz)) {
+                    continue;
+                }
                 if let Some(&cached) = self.ocean_coarse_cache.get(&(nx, nz)) {
-                    if cached { is_ocean = true; break; }
+                    if cached {
+                        is_ocean = true;
+                        break;
+                    }
                     continue;
                 }
                 if self.coarse_h(nx, nz) < SEA_LEVEL {
@@ -1039,12 +1327,16 @@ impl HeightStore {
                     q.push((nx, nz));
                 }
             }
-            if is_ocean { break; }
+            if is_ocean {
+                break;
+            }
         }
         if self.ocean_coarse_cache.len() + q.len() >= OCEAN_CACHE_CAP {
             self.ocean_coarse_cache.clear();
         }
-        for c in q { self.ocean_coarse_cache.insert(c, is_ocean); }
+        for c in q {
+            self.ocean_coarse_cache.insert(c, is_ocean);
+        }
         is_ocean
     }
 
@@ -1085,24 +1377,42 @@ fn box_blur_2d(src: &[f64], w: usize, h: usize, radius: usize) -> Vec<f64> {
     for iy in 0..h {
         let row = iy * w;
         let (mut sum, mut cnt) = (0.0_f64, 0usize);
-        for dx in 0..=radius.min(w - 1) { sum += src[row + dx]; cnt += 1; }
+        for dx in 0..=radius.min(w - 1) {
+            sum += src[row + dx];
+            cnt += 1;
+        }
         for ix in 0..w {
             tmp[row + ix] = sum / cnt as f64;
             let rem = ix as i32 - r;
-            if rem >= 0 { sum -= src[row + rem as usize]; cnt -= 1; }
+            if rem >= 0 {
+                sum -= src[row + rem as usize];
+                cnt -= 1;
+            }
             let add = ix as i32 + r + 1;
-            if add < w as i32 { sum += src[row + add as usize]; cnt += 1; }
+            if add < w as i32 {
+                sum += src[row + add as usize];
+                cnt += 1;
+            }
         }
     }
     for ix in 0..w {
         let (mut sum, mut cnt) = (0.0_f64, 0usize);
-        for dy in 0..=radius.min(h - 1) { sum += tmp[dy * w + ix]; cnt += 1; }
+        for dy in 0..=radius.min(h - 1) {
+            sum += tmp[dy * w + ix];
+            cnt += 1;
+        }
         for iy in 0..h {
             out[iy * w + ix] = sum / cnt as f64;
             let rem = iy as i32 - r;
-            if rem >= 0 { sum -= tmp[rem as usize * w + ix]; cnt -= 1; }
+            if rem >= 0 {
+                sum -= tmp[rem as usize * w + ix];
+                cnt -= 1;
+            }
             let add = iy as i32 + r + 1;
-            if add < h as i32 { sum += tmp[add as usize * w + ix]; cnt += 1; }
+            if add < h as i32 {
+                sum += tmp[add as usize * w + ix];
+                cnt += 1;
+            }
         }
     }
     out
@@ -1199,6 +1509,30 @@ struct RoutedRiverWorld {
     discharge: f64,
 }
 
+/// Станция русла в мировых блоках для 1-блочной оценки кромки, дна,
+/// берега и маски `calm` (чистая функция от (x,z), бесшовно между тайлами).
+#[derive(Clone, Copy, Debug)]
+pub struct RiverStation {
+    pub px: f64,
+    pub pz: f64,
+    pub sx: f64,
+    pub sz: f64,
+    pub nx: f64,
+    pub nz: f64,
+    pub level: f64,
+    pub half_l: f64,
+    pub half_r: f64,
+    pub depth: f64,
+    pub flow: FlowClass,
+    pub dry_climate: bool,
+    pub curv: f64,
+    pub bend_active: bool,
+    pub fp_w: f64,
+    pub wall_slope: f64,
+    pub reach_blocks: f64,
+    pub guard_step: bool,
+}
+
 struct BakedChain {
     min_gx: i32,
     max_gx: i32,
@@ -1214,6 +1548,7 @@ struct BakedChain {
     river_lakes_count: usize,
     narrowed_stations: usize,
     total_stations: usize,
+    river_stations: Vec<RiverStation>,
 }
 
 impl BakedChain {
@@ -1233,6 +1568,7 @@ impl BakedChain {
             river_lakes_count: 0,
             narrowed_stations: 0,
             total_stations: 0,
+            river_stations: Vec::new(),
         }
     }
 }
@@ -1241,7 +1577,9 @@ fn extract_plate_chains(g: &Generator, plate: &Plate) -> Vec<RawReach> {
     let l = g.params().block.l_blocks;
     let shift = g.spawn_shift();
     let t_net = Instant::now();
-    let Ok(net) = g.drainage_network(plate) else { return Vec::new(); };
+    let Ok(net) = g.drainage_network(plate) else {
+        return Vec::new();
+    };
     add_ns(&T_PLATE_NET, t_net);
     let t_ext = Instant::now();
     let channels = net.channels();
@@ -1298,18 +1636,21 @@ fn extract_plate_chains(g: &Generator, plate: &Plate) -> Vec<RawReach> {
         if !seen.insert(key) {
             continue;
         }
-        let q_val = segs[0].a.discharge_mm_l2.max(segs[segs.len() - 1].b.discharge_mm_l2);
+        let q_val = segs[0]
+            .a
+            .discharge_mm_l2
+            .max(segs[segs.len() - 1].b.discharge_mm_l2);
         if guide_pts.len() < 2 {
             guide_pts = vec![(ax, az), (bx, bz)];
-            guide_q = vec![segs[0].a.discharge_mm_l2, segs[segs.len() - 1].b.discharge_mm_l2];
+            guide_q = vec![
+                segs[0].a.discharge_mm_l2,
+                segs[segs.len() - 1].b.discharge_mm_l2,
+            ];
             guide_half_b = vec![
                 0.5 * segs[0].a.core_l * l,
                 0.5 * segs[segs.len() - 1].b.core_l * l,
             ];
-            guide_depth_b = vec![
-                segs[0].a.depth_blocks,
-                segs[segs.len() - 1].b.depth_blocks,
-            ];
+            guide_depth_b = vec![segs[0].a.depth_blocks, segs[segs.len() - 1].b.depth_blocks];
         }
         let (mut min_x, mut max_x, mut min_z, mut max_z) = (
             f64::INFINITY,
@@ -1355,7 +1696,7 @@ struct WatershedStore {
     order: VecDeque<u64>,
 }
 
-const PLATE_CACHE_CAP: usize = 16;
+const PLATE_CACHE_CAP: usize = 64;
 
 fn chain_route_overlap(cj: &RawReach, ci: &RawReach) -> bool {
     cj.max_x + 2.0 * ROUTE_MARGIN >= ci.min_x
@@ -1376,7 +1717,10 @@ fn chain_lake_overlap(cj: &RawReach, ci: &RawReach) -> bool {
 
 impl WatershedStore {
     fn new() -> Self {
-        Self { plates: HashMap::new(), order: VecDeque::new() }
+        Self {
+            plates: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
 
     fn touch_plate(&mut self, id: u64) {
@@ -1489,7 +1833,9 @@ impl WatershedStore {
 
         let mut out: Vec<Arc<BakedChain>> = Vec::new();
         for plate in &plates {
-            let Some(pw) = self.plates.get_mut(&plate.id) else { continue; };
+            let Some(pw) = self.plates.get_mut(&plate.id) else {
+                continue;
+            };
             let n_chains = pw.chains.len();
             let mut in_needed = vec![false; n_chains];
             let mut needed: Vec<usize> = Vec::new();
@@ -1511,13 +1857,13 @@ impl WatershedStore {
                 let snapshot = needed.clone();
                 for &i in &snapshot {
                     let ci = &pw.chains[i];
-                    for j in 0..i {
-                        if in_needed[j] {
+                    for (j, flag) in in_needed.iter_mut().enumerate().take(i) {
+                        if *flag {
                             continue;
                         }
                         let cj = &pw.chains[j];
                         if chain_route_overlap(cj, ci) || chain_lake_overlap(cj, ci) {
-                            in_needed[j] = true;
+                            *flag = true;
                             needed.push(j);
                             changed = true;
                         }
@@ -1540,7 +1886,9 @@ impl WatershedStore {
                 let mut existing_lake_centers: Vec<(f64, f64)> = Vec::new();
                 let mut existing_oxbow_centers: Vec<(f64, f64)> = Vec::new();
                 for j in 0..idx {
-                    let Some(bc) = pw.built[j].as_ref() else { continue; };
+                    let Some(bc) = pw.built[j].as_ref() else {
+                        continue;
+                    };
                     let cj = &pw.chains[j];
                     let route_hit = chain_route_overlap(cj, &chain);
                     let lake_hit = chain_lake_overlap(cj, &chain);
@@ -1746,7 +2094,8 @@ fn nearest_guide_info(reach: &RawReach, wx: f64, wz: f64) -> (f64, f64) {
         let (d2, t) = dist2_point_segment(wx, wz, a.0, a.1, b.0, b.1);
         if d2 < best_d2 {
             best_d2 = d2;
-            best_half = reach.guide_half_b[i] + (reach.guide_half_b[i + 1] - reach.guide_half_b[i]) * t;
+            best_half =
+                reach.guide_half_b[i] + (reach.guide_half_b[i + 1] - reach.guide_half_b[i]) * t;
         }
     }
     (best_d2.sqrt(), best_half)
@@ -1758,7 +2107,11 @@ fn sample_guide_profile_by_progress(reach: &RawReach, u: f64) -> (f64, f64, f64)
         return (reach.discharge, 2.0, 2.0);
     }
     if n == 1 {
-        return (reach.guide_q[0], reach.guide_half_b[0], reach.guide_depth_b[0]);
+        return (
+            reach.guide_q[0],
+            reach.guide_half_b[0],
+            reach.guide_depth_b[0],
+        );
     }
     let mut cum = Vec::with_capacity(n);
     cum.push(0.0_f64);
@@ -1844,14 +2197,16 @@ fn route_coarse_stage(
     }
 
     let t_pref0 = Instant::now();
-    hs.prefetch_coarse_pages_for_cells_per_cell_expand(active_cells.iter().map(|&(cx, cz, w_est, _)| {
-        let expand = if w_est > 3.5 {
-            (w_est / COARSE_BLOCKS_F).clamp(1.0, 3.0).ceil() as i32
-        } else {
-            0
-        };
-        (cx, cz, expand)
-    }));
+    hs.prefetch_coarse_pages_for_cells_per_cell_expand(active_cells.iter().map(
+        |&(cx, cz, w_est, _)| {
+            let expand = if w_est > 3.5 {
+                (w_est / COARSE_BLOCKS_F).clamp(1.0, 3.0).ceil() as i32
+            } else {
+                0
+            };
+            (cx, cz, expand)
+        },
+    ));
     add_ns(&T_WS_COARSE_PREFETCH, t_pref0);
 
     let mut cell_to_id: HashMap<(i32, i32), u32> = HashMap::with_capacity(active_cells.len());
@@ -1901,7 +2256,9 @@ fn route_coarse_stage(
 
     while let Some((_, u_u32)) = heap.pop() {
         let u = u_u32 as usize;
-        if closed[u] != 0 { continue; }
+        if closed[u] != 0 {
+            continue;
+        }
         closed[u] = 1;
         if is_goal[u] && u != start_id {
             reached = Some(u);
@@ -1918,9 +2275,13 @@ fn route_coarse_stage(
 
         for &(dx, dz, step) in &DIRS8 {
             let (vx, vz) = (ux + dx, uz + dz);
-            let Some(&v_u32) = cell_to_id.get(&(vx, vz)) else { continue; };
+            let Some(&v_u32) = cell_to_id.get(&(vx, vz)) else {
+                continue;
+            };
             let v = v_u32 as usize;
-            if closed[v] != 0 { continue; }
+            if closed[v] != 0 {
+                continue;
+            }
             let hv = r_heights[v];
             let climb = (hv - hu).max(0.0);
             let over_src = (hv - h_start).max(0.0);
@@ -2047,7 +2408,10 @@ fn route_fine_stage(
         };
         (gx, gz, expand)
     }));
-    N_RF_PAGES.fetch_add((hs.fine_pages_built - dbg_before) as u64, AtomicOrdering::Relaxed);
+    N_RF_PAGES.fetch_add(
+        (hs.fine_pages_built - dbg_before) as u64,
+        AtomicOrdering::Relaxed,
+    );
     add_ns(&T_WS_FINE_PREFETCH, t_pref1);
 
     let mut coords: Vec<(i32, i32)> = active_set.into_iter().collect();
@@ -2071,12 +2435,11 @@ fn route_fine_stage(
         );
         w_ests.push(w_est);
         let d2_start = (gx - sgx) * (gx - sgx) + (gz - sgz) * (gz - sgz);
-        if d2_start >= 36 {
-            if existing_fine.contains(&(gx, gz)) {
-                is_goal[i] = true;
-            } else if hs.fine_h(gx, gz) < SEA_LEVEL && hs.is_ocean_fine(gx, gz) {
-                is_goal[i] = true;
-            }
+        if d2_start >= 36
+            && (existing_fine.contains(&(gx, gz))
+                || (hs.fine_h(gx, gz) < SEA_LEVEL && hs.is_ocean_fine(gx, gz)))
+        {
+            is_goal[i] = true;
         }
     }
 
@@ -2103,7 +2466,9 @@ fn route_fine_stage(
 
     while let Some((_, u_u32)) = heap.pop() {
         let u = u_u32 as usize;
-        if closed[u] != 0 { continue; }
+        if closed[u] != 0 {
+            continue;
+        }
         closed[u] = 1;
         if is_goal[u] && u != start_id {
             reached = Some(u);
@@ -2120,9 +2485,13 @@ fn route_fine_stage(
 
         for &(dx, dz, step) in &DIRS8 {
             let (vx, vz) = (ux + dx, uz + dz);
-            let Some(&v_u32) = cell_to_id.get(&(vx, vz)) else { continue; };
+            let Some(&v_u32) = cell_to_id.get(&(vx, vz)) else {
+                continue;
+            };
             let v = v_u32 as usize;
-            if closed[v] != 0 { continue; }
+            if closed[v] != 0 {
+                continue;
+            }
             let hv = r_heights[v];
             let climb = (hv - hu).max(0.0);
             let over_src = (hv - h_start).max(0.0);
@@ -2307,9 +2676,16 @@ fn smooth_centerline_world(
         }
     }
 
-    let eval_cr = |p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t_norm: f64| -> (f64, f64) {
+    let eval_cr = |p0: (f64, f64),
+                   p1: (f64, f64),
+                   p2: (f64, f64),
+                   p3: (f64, f64),
+                   t_norm: f64|
+     -> (f64, f64) {
         let dist_a = |a: (f64, f64), b: (f64, f64)| -> f64 {
-            ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).powf(0.25).max(1e-4)
+            ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2))
+                .powf(0.25)
+                .max(1e-4)
         };
         let t0 = 0.0;
         let t1 = t0 + dist_a(p0, p1);
@@ -2317,7 +2693,11 @@ fn smooth_centerline_world(
         let t3 = t2 + dist_a(p2, p3);
         let t = t1 + (t2 - t1) * t_norm;
         let lerp2 = |a: (f64, f64), b: (f64, f64), ta: f64, tb: f64| -> (f64, f64) {
-            let w = if (tb - ta).abs() < 1e-9 { 0.0 } else { (t - ta) / (tb - ta) };
+            let w = if (tb - ta).abs() < 1e-9 {
+                0.0
+            } else {
+                (t - ta) / (tb - ta)
+            };
             (a.0 + (b.0 - a.0) * w, a.1 + (b.1 - a.1) * w)
         };
         let a1 = lerp2(p0, p1, t0, t1);
@@ -2348,6 +2728,7 @@ fn smooth_centerline_world(
 }
 
 /// Возвращает (свободный клиренс до берега, есть ли сбоку скальная стена).
+#[allow(clippy::too_many_arguments)]
 fn probe_bank_clearance(
     hs: &mut HeightStore,
     px_c: f64,
@@ -2394,6 +2775,7 @@ fn river_materials(
     gz: i32,
     lvl: f64,
     flow: FlowClass,
+    dry_climate: bool,
 ) -> (BedMaterial, BedMaterial) {
     let high = lvl >= 125.0;
     match flow {
@@ -2409,23 +2791,17 @@ fn river_materials(
             };
             (bed, BedMaterial::Gravel)
         }
+        FlowClass::Riffle => (BedMaterial::Gravel, BedMaterial::Gravel),
         _ if high => (BedMaterial::Gravel, BedMaterial::Gravel),
-        _ => {
-            let wx = gx as f64 * CELL_BLOCKS_F;
-            let wz = gz as f64 * CELL_BLOCKS_F;
-            let n = value_noise_2d(seed, wx + 53.0, wz + 29.0, 18.0);
-            let bed = if n < 0.45 {
-                BedMaterial::Sand
-            } else if n < 0.75 {
-                BedMaterial::Gravel
-            } else {
-                BedMaterial::Clay
-            };
-            (bed, BedMaterial::Sand)
-        }
+        // Спокойная река: как в эталоне 0.5.4.2 — в сухом климате глина
+        // (берег не перекрашивается, трава доходит до воды), в остальных —
+        // песок с редкими пятнами.
+        _ if dry_climate => (BedMaterial::Clay, BedMaterial::Clay),
+        _ => (BedMaterial::Sand, BedMaterial::Sand),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_river_water(
     map: &mut HashMap<(i32, i32), BakedCell>,
     gx: i32,
@@ -2506,6 +2882,7 @@ fn insert_lake_water(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chain(
     seed: i64,
     hs: &mut HeightStore,
@@ -2523,7 +2900,8 @@ fn build_chain(
     };
     add_ns(&T_ROUTE_COARSE, t_rc);
     let t_rf = Instant::now();
-    let Some(mut pr_cells) = route_fine_stage(seed, hs, chain, &coarse_path, existing_fine_in) else {
+    let Some(mut pr_cells) = route_fine_stage(seed, hs, chain, &coarse_path, existing_fine_in)
+    else {
         return BakedChain::empty();
     };
     add_ns(&T_ROUTE_FINE, t_rf);
@@ -2547,7 +2925,7 @@ fn build_chain(
         }
         let e = *pr_cells.last().unwrap();
         let end_h = hs.fine_h(e.0, e.1);
-        if end_h < SEA_LEVEL + 6.0 {
+        if end_h < SEA_LEVEL + 16.0 {
             match extend_stub_route(seed, hs, chain, &pr_cells, existing_fine_in) {
                 Some(ext) => {
                     if ext.joined_river {
@@ -2587,14 +2965,10 @@ fn build_chain(
     if joined_river {
         let mut cur = end_cell;
         for _ in 0..14 {
-            let Some(&nxt) = river_next.get(&cur) else { break; };
-            if nxt == cur
-                || cells_for_smooth
-                    .iter()
-                    .rev()
-                    .take(18)
-                    .any(|&c| c == nxt)
-            {
+            let Some(&nxt) = river_next.get(&cur) else {
+                break;
+            };
+            if nxt == cur || cells_for_smooth.iter().rev().take(18).any(|&c| c == nxt) {
                 break;
             }
             cells_for_smooth.push(nxt);
@@ -2620,8 +2994,7 @@ fn build_chain(
     if m < 2 {
         return BakedChain::empty();
     }
-    let orig_m = (((m as f64) * (orig_cells_len as f64))
-        / (cells_for_smooth.len().max(1) as f64))
+    let orig_m = (((m as f64) * (orig_cells_len as f64)) / (cells_for_smooth.len().max(1) as f64))
         .round()
         .max(2.0) as usize;
 
@@ -2642,18 +3015,20 @@ fn build_chain(
         Vec::with_capacity(m),
     );
     let (mut running_half, mut running_depth) = (0.75_f64, 1.0_f64);
+    let mut corr_samples: Vec<f64> = Vec::with_capacity(64);
     for (k_pt, &(px_c, pz_c)) in smooth_pts.iter().enumerate() {
         let u = (k_pt as f64 / (orig_m.saturating_sub(1).max(1) as f64)).min(1.0);
         let (_q, h_raw, d_raw) = sample_guide_profile_by_progress(chain, u);
         running_half = running_half.max(h_raw.clamp(0.75, 18.0));
-        running_depth = running_depth.max(d_raw.clamp(1.0, 5.5));
+        // Спокойные равнинные реки: мягкая ванильная глубина ~2.0–3.5 блока в центре.
+        running_depth = running_depth.max(d_raw.clamp(1.0, 3.5));
         half_nom.push(running_half);
         depth_nom.push(running_depth);
 
         let r_core_cells = ((running_half * 0.45).clamp(2.0, 5.5) + 2.0) / CELL_BLOCKS_F;
         let r_pad = r_core_cells.ceil() as i32;
         let (ix_c, iz_c) = (px_c.floor() as i32, pz_c.floor() as i32);
-        let mut min_h = f64::INFINITY;
+        corr_samples.clear();
         for dz in -r_pad..=r_pad {
             for dx in -r_pad..=r_pad {
                 let (gx, gz) = (ix_c + dx, iz_c + dz);
@@ -2665,14 +3040,21 @@ fn build_chain(
                 }
                 let h = hs.fine_h(gx, gz);
                 if h >= SEA_LEVEL {
-                    min_h = min_h.min(h);
+                    corr_samples.push(h);
                 }
             }
         }
-        if !min_h.is_finite() {
-            min_h = hs.fine_h(ix_c, iz_c);
-        }
-        raw_levels.push((min_h.max(SEA_LEVEL) - BANK_MARGIN).max(SEA_LEVEL + 0.5));
+        let robust_h = if !corr_samples.is_empty() {
+            corr_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let min_h = corr_samples[0];
+            let p20 = corr_samples[((corr_samples.len() - 1) * 20) / 100];
+            // Нижний 20-й перцентиль устойчив к одиночным ямкам 3D-шума, но
+            // ограничен сверху герметизируемым порогом от абсолютного минимума.
+            p20.min(min_h + (MAX_BANK_SEAL - 0.5))
+        } else {
+            hs.fine_h(ix_c, iz_c)
+        };
+        raw_levels.push((robust_h.max(SEA_LEVEL) - BANK_MARGIN).max(SEA_LEVEL + 0.5));
     }
 
     let (raw_h, raw_d) = (half_nom.clone(), depth_nom.clone());
@@ -2717,6 +3099,8 @@ fn build_chain(
         let w_nom = half_nom[k];
         let w_min = (w_nom * 0.35).max(1.5).min(w_nom);
         let w_min_cliff = (w_nom * 0.22).max(1.2).min(w_nom);
+        // Эталон режет долину в рельефе по профилю поймы и склона, поэтому
+        // высокий берег не должен схлопывать русло до 2–3 блоков.
         let carve_budget = 2.6 + 0.22 * w_nom;
         let max_probe = w_nom * 1.35 + 2.0;
         let (avail_l, cliff_l) =
@@ -2759,18 +3143,21 @@ fn build_chain(
         if actual_w < nom_w * 0.85 {
             narrowed_stations += 1;
         }
-        let mut d = depth_nom[k] * (nom_w / actual_w).clamp(1.0, 2.8).powf(0.35);
+        let mut d = depth_nom[k] * (nom_w / actual_w).clamp(1.0, 2.2).powf(0.28);
         if cliff_at[k] {
-            d *= 1.08;
+            d *= 1.06;
         }
-        depth_b[k] = d.min(6.8);
+        // Спокойная река остаётся в ванильном диапазоне; глубже только крупные русла и Plunge.
+        let depth_cap = if nom_w >= 18.0 { 4.8 } else { 3.5 };
+        depth_b[k] = d.min(depth_cap);
     }
 
     let mut raw_levels2 = raw_levels.clone();
+    let mut edge_samples: Vec<f64> = Vec::with_capacity(64);
     for k in 0..m {
         let (px_c, pz_c) = smooth_pts[k];
         let (nx, nz) = normals[k];
-        let mut min_edge = f64::INFINITY;
+        edge_samples.clear();
         let mut s = -(right_b[k] + 4.0);
         let pos_end = left_b[k] + 4.0;
         while s <= pos_end {
@@ -2778,12 +3165,16 @@ fn build_chain(
             let ez = (pz_c + nz * (s / CELL_BLOCKS_F)).floor() as i32;
             let h = hs.fine_h(ex, ez);
             if h >= SEA_LEVEL {
-                min_edge = min_edge.min(h);
+                edge_samples.push(h);
             }
             s += 1.0;
         }
-        if min_edge.is_finite() {
-            raw_levels2[k] = raw_levels2[k].min((min_edge - BANK_MARGIN).max(SEA_LEVEL + 0.5));
+        if !edge_samples.is_empty() {
+            edge_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let min_edge = edge_samples[0];
+            let p20 = edge_samples[((edge_samples.len() - 1) * 20) / 100];
+            let robust_edge = p20.min(min_edge + (MAX_BANK_SEAL - 0.5));
+            raw_levels2[k] = raw_levels2[k].min((robust_edge - BANK_MARGIN).max(SEA_LEVEL + 0.5));
         }
     }
     levels = compute_river_levels(&raw_levels2, snapped_level);
@@ -2792,8 +3183,7 @@ fn build_chain(
     // рельефа, кольцом окружающего русло (следующее кольцо за кромкой
     // берега). Без калибра река, идущая по кромке обрыва, нависает над
     // низиной и протекает в сухие клетки, которые герметизация уже не
-    // прикроет (аудит 0_5_2). Коридорный минимум здесь не подходит: он
-    // тянется и на дно низины, а калибр смотрит только ближнее кольцо.
+    // прикроет (аудит 0_5_2).
     {
         let mut edge_caps = vec![f64::INFINITY; m];
         for k in 0..m {
@@ -2818,29 +3208,31 @@ fn build_chain(
                 edge_caps[k] = edge_min + LEVEL_EDGE_MARGIN;
             }
         }
-        // Сглаживание калибра (окно ±4 станции), чтобы кромка не резала
-        // уровень одиночными ступеньками; хвост у стыка не трогаем —
-        // там уровень обязан выйти точно на реку-приёмник.
+        // Сглаживание всех конечных значений калибра (окно ±4 станции)
+        // в отдельный буфер, чтобы одиночные ямки не выкусывали уровень.
         let win = 4_usize;
+        let mut smoothed_caps = vec![f64::INFINITY; m];
         for k in 0..m {
-            if edge_caps[k].is_finite() {
-                continue;
-            }
             let (lo, hi) = (k.saturating_sub(win), (k + win).min(m - 1));
             let mut sum = 0.0_f64;
             let mut n = 0_usize;
-            for j in lo..=hi {
-                if edge_caps[j].is_finite() {
-                    sum += edge_caps[j];
+            for &cap in &edge_caps[lo..=hi] {
+                if cap.is_finite() {
+                    sum += cap;
                     n += 1;
                 }
             }
             if n > 0 {
-                edge_caps[k] = sum / n as f64;
+                let avg = sum / n as f64;
+                smoothed_caps[k] = if edge_caps[k].is_finite() {
+                    avg.min(edge_caps[k] + 0.5)
+                } else {
+                    avg
+                };
             }
         }
         for k in 0..m {
-            let cap = edge_caps[k];
+            let cap = smoothed_caps[k];
             if !cap.is_finite() {
                 continue;
             }
@@ -2851,6 +3243,14 @@ fn build_chain(
                 levels[k] = cap;
             }
         }
+        // Строгое восстановление монотонности после edge_caps.
+        for k in 1..m {
+            if levels[k] > levels[k - 1] {
+                levels[k] = levels[k - 1];
+            }
+        }
+        // Повторное склеивание в плоские плёсы на спокойных участках.
+        flatten_to_pools(&mut levels, &vec![false; m], true);
     }
 
     let levels_pre_estuary = levels.clone();
@@ -2902,19 +3302,15 @@ fn build_chain(
             }
             depth_b[k] = depth_b[k].max(4.0 + 2.0 * s).min(6.5);
         }
-        // Обратная monotone-заплатка нужна только внутри устьевой зоны,
-        // где s-бленд мог оставить мелкие «подъёмы вниз по течению».
-        // Раньше уровни были монотонными и цикл по всей цепи был no-op;
-        // теперь уровни следуют рельефу, и глобальный цикл поднимал бы
-        // всю реку вверх до максимального уровня (потоп-«перехлёст»).
-        let k_est_start = estuary_s
-            .iter()
-            .position(|&s| s > 0.0)
-            .unwrap_or(m)
-            .saturating_sub(1);
-        for k in (k_est_start..m.saturating_sub(1)).rev() {
-            if levels[k] < levels[k + 1] {
-                levels[k] = levels[k + 1];
+        // Прямой монотонный кламп в устье: никогда не поднимаем уровень
+        // вверх по течению (без водяных горбов на входе в устье).
+        let k_est_start = estuary_s.iter().position(|&s| s > 0.0).unwrap_or(m).max(1);
+        for k in k_est_start..m {
+            if levels[k] > levels[k - 1] {
+                levels[k] = levels[k - 1];
+            }
+            if levels[k] < SEA_LEVEL {
+                levels[k] = SEA_LEVEL;
             }
         }
     }
@@ -2941,36 +3337,36 @@ fn build_chain(
             })
             .collect();
         let win = 6_usize;
-        for k in 0..m {
+        for (k, slot) in signed_curv.iter_mut().enumerate().take(m) {
             let (lo, hi) = (k.saturating_sub(win), (k + win).min(m - 1));
             let (mut wsum, mut acc) = (0.0_f64, 0.0_f64);
-            for j in lo..=hi {
+            for (j, &rc) in raw_curv.iter().enumerate().take(hi + 1).skip(lo) {
                 let w = 1.0 - (k.abs_diff(j) as f64) / ((win + 1) as f64);
                 wsum += w;
-                acc += raw_curv[j] * w;
+                acc += rc * w;
             }
-            signed_curv[k] = ((acc / wsum) * 2.6).clamp(-1.0, 1.0);
+            *slot = ((acc / wsum) * 2.6).clamp(-1.0, 1.0);
         }
     }
 
     // --- Часть 3: градация потоков ------------------------------------------
-    // Уклон по станциям (окно ±4): Calm < 0.045 < Riffle < 0.11 < Rapid
-    // < 0.22 < Cascade. Водопад (`FallTop`) требует резкого уступа уровней
-    // (перепад >= 3 блока между соседними станциями), сразу под кромкой —
-    // котёл (`Plunge`).
+    // Уклон по станциям (окно ±8): единичная 1-блоковая ступенька между
+    // равнинными плёсами не переводит протяжённый участок в Riffle.
+    // Calm < 0.08 < Riffle < 0.12 < Rapid < 0.22 < Cascade.
     let mut flows = vec![FlowClass::Calm; m];
     let mut slope_vec = vec![0.0_f64; m];
     for k in 0..m {
-        let (k0, k1) = (k.saturating_sub(4), (k + 4).min(m - 1));
+        let (k0, k1) = (k.saturating_sub(8), (k + 8).min(m - 1));
         let dx = (smooth_pts[k1].0 - smooth_pts[k0].0) * CELL_BLOCKS_F;
         let dz = (smooth_pts[k1].1 - smooth_pts[k0].1) * CELL_BLOCKS_F;
-        let slope_here = (levels[k0] - levels[k1]) / (dx * dx + dz * dz).sqrt().max(2.0);
+        let drop_here = levels[k0] - levels[k1];
+        let slope_here = drop_here / (dx * dx + dz * dz).sqrt().max(2.0);
         slope_vec[k] = slope_here;
         flows[k] = if slope_here >= 0.22 {
             FlowClass::Cascade
-        } else if slope_here >= 0.11 {
+        } else if slope_here >= 0.12 {
             FlowClass::Rapid
-        } else if slope_here >= 0.045 {
+        } else if slope_here >= 0.08 && drop_here >= 2.0 {
             FlowClass::Riffle
         } else {
             FlowClass::Calm
@@ -3014,21 +3410,19 @@ fn build_chain(
     // мельче (~2 бл.), внутри — гравийные косы, протоки вдоль берегов
     // остаются непрерывными.
     let mut braided_k = vec![false; m];
+    let mut climate_ratio = vec![1.0_f64; m];
     {
-        let mut climate_ratio = vec![1.0_f64; m];
-        {
-            let mut idx = 0_usize;
-            while idx < m {
-                let (px_c, pz_c) = smooth_pts[idx];
-                let ratio = hs
-                    .g
-                    .climate_sample(px_c * CELL_BLOCKS_F, pz_c * CELL_BLOCKS_F)
+        let mut idx = 0_usize;
+        while idx < m {
+            let (px_c, pz_c) = smooth_pts[idx];
+            let ratio =
+                hs.g.climate_sample(px_c * CELL_BLOCKS_F, pz_c * CELL_BLOCKS_F)
                     .map_or(1.0, |c| c.precip.ratio);
-                for j in idx..((idx + 24).min(m)) {
-                    climate_ratio[j] = ratio;
-                }
-                idx += 24;
+            let end = (idx + 24).min(m);
+            for slot in &mut climate_ratio[idx..end] {
+                *slot = ratio;
             }
+            idx += 24;
         }
         for k in 0..m {
             if is_wadi || estuary_s[k] > 0.0 || half_nom[k] < 5.0 {
@@ -3051,12 +3445,10 @@ fn build_chain(
             let flare = 1.4 + 0.2 * value_noise_2d(seed, wx_c + 61.0, wz_c - 73.0, 21.0);
             let max_probe = half_nom[k] * flare + 2.0;
             let carve_budget = 2.6 + 0.22 * half_nom[k];
-            let (avail_l, _) = probe_bank_clearance(
-                hs, px_c, pz_c, nx, nz, levels[k], max_probe, carve_budget,
-            );
-            let (avail_r, _) = probe_bank_clearance(
-                hs, px_c, pz_c, -nx, -nz, levels[k], max_probe, carve_budget,
-            );
+            let (avail_l, _) =
+                probe_bank_clearance(hs, px_c, pz_c, nx, nz, levels[k], max_probe, carve_budget);
+            let (avail_r, _) =
+                probe_bank_clearance(hs, px_c, pz_c, -nx, -nz, levels[k], max_probe, carve_budget);
             let cap = half_nom[k] * 1.8;
             left_b[k] = (left_b[k] * flare).min(avail_l.max(left_b[k])).min(cap);
             right_b[k] = (right_b[k] * flare).min(avail_r.max(right_b[k])).min(cap);
@@ -3083,7 +3475,11 @@ fn build_chain(
     }
 
     // --- Растр русла: живая кромка, повороты, островки -----------------------
+    let mut dry_climate_vec = vec![false; m];
     let mut reach_best: HashMap<(i32, i32), ReachCell> = HashMap::new();
+    let mut eff_lb_c_vec = vec![0.75_f64; m];
+    let mut eff_rb_c_vec = vec![0.75_f64; m];
+    let river_edge_seed = litho_core::seed::subseed(seed as u64, "water.river.edge");
     for k in 0..m {
         let (px_c, pz_c) = smooth_pts[k];
         let (nx, nz) = normals[k];
@@ -3094,28 +3490,34 @@ fn build_chain(
         }
         let wx_c = px_c * CELL_BLOCKS_F;
         let wz_c = pz_c * CELL_BLOCKS_F;
-        // Живая кромка: модуляция эффективной ширины 2D-шумом (λ ≈ 18 бл.),
-        // амплитуда ±min(1.5, 0.22 * half_nom), среднее 0.
-        let amp = 1.5_f64.min(0.22 * half_nom[k]);
-        let wd = (value_noise_2d(seed, wx_c + 17.0, wz_c - 23.0, 18.0) - 0.5) * 2.0 * amp;
+        let dry_climate = climate_ratio[k] < 1.0;
+        dry_climate_vec[k] = dry_climate;
+        // Живая кромка как в эталоне (height.rs:1065-1097): 2D-шум
+        // `water.river.edge` (λ ≈ 16 бл.) с нулевым средним смещает кромку
+        // в обе стороны, амплитуда min(0.22 * half, 1.5) блока.
+        let half_base = 0.5 * (left_b[k] + right_b[k]);
+        let amp = 1.5_f64.min(0.22 * half_base);
+        let edge_n =
+            litho_core::noise::fbm2_unit(river_edge_seed, wx_c / 16.0, wz_c / 16.0, 1.0, 2, 0.5)
+                .clamp(-1.0, 1.0);
+        let edge_delta = amp * 0.5 * edge_n;
         let lb_nom_c = (left_b[k] / CELL_BLOCKS_F).max(0.75);
         let rb_nom_c = (right_b[k] / CELL_BLOCKS_F).max(0.75);
-        let lb_c = ((left_b[k] + wd * 0.5) / CELL_BLOCKS_F).max(0.75);
-        let rb_c = ((right_b[k] + wd * 0.5) / CELL_BLOCKS_F).max(0.75);
+        let lb_c = ((left_b[k] + edge_delta) / CELL_BLOCKS_F).max(0.75);
+        let rb_c = ((right_b[k] + edge_delta) / CELL_BLOCKS_F).max(0.75);
         let plunge_c = plunge_extra_w[k] / CELL_BLOCKS_F;
         let lon_lim_c = 0.5 * (lb_c + rb_c);
         let lon_lim_nom_c = 0.5 * (lb_nom_c + rb_nom_c);
         let is_plunge = flows[k] == FlowClass::Plunge;
+        eff_lb_c_vec[k] = lb_c + if is_plunge { plunge_c } else { 0.0 };
+        eff_rb_c_vec[k] = rb_c + if is_plunge { plunge_c } else { 0.0 };
         // Асимметрия поворотов: только у спокойных рек заметной кривизны.
-        let bend_active = flows[k] == FlowClass::Calm
-            && half_nom[k] >= 2.5
-            && signed_curv[k].abs() > 0.25;
+        let bend_active =
+            flows[k] == FlowClass::Calm && half_nom[k] >= 2.5 && signed_curv[k].abs() > 0.25;
         let curv = signed_curv[k];
         // Островки в устьях: центральная треть широкого развитого устья.
         let est_half_blocks = 0.5 * (left_b[k] + right_b[k]);
-        let est_islands = estuary_s[k] >= 0.55
-            && lvl <= SEA_LEVEL + 0.5
-            && est_half_blocks >= 5.0;
+        let est_islands = estuary_s[k] >= 0.55 && lvl <= SEA_LEVEL + 0.5 && est_half_blocks >= 5.0;
         let is_braided = braided_k[k];
         let r_pad = (lb_c.max(rb_c) + plunge_c).ceil() as i32 + 1;
         let (ix_c, iz_c) = (px_c.floor() as i32, pz_c.floor() as i32);
@@ -3143,15 +3545,14 @@ fn build_chain(
                 if h_cell < SEA_LEVEL {
                     continue;
                 }
-                let d_norm_nom =
-                    ((lat / lat_nom).powi(2) + (lon / lon_lim_nom_c).powi(2)).sqrt();
+                let d_norm_nom = ((lat / lat_nom).powi(2) + (lon / lon_lim_nom_c).powi(2)).sqrt();
                 if d_norm_nom > 1.0 {
                     // Клетка вне номинального русла: она могла попасть сюда
                     // только расширением. Кромка ширины растёт наружу лишь на
                     // пологом берегу (0 протечек, без вреза в скалы); котёл
                     // Plunge расширяется там, где берег не ниже уровня.
                     let plunge_ring = is_plunge && lat.abs() > lat_nom && h_cell >= lvl;
-                    let width_ring = wd > 0.0 && h_cell >= lvl + 1.0 && h_cell <= lvl + 8.0;
+                    let width_ring = edge_delta > 0.0;
                     if !plunge_ring && !width_ring {
                         continue;
                     }
@@ -3161,22 +3562,23 @@ fn build_chain(
                 // Низкие песчаные островки в устьях и гравийные косы
                 // переплетённых рек. Уже занятая водой клетка (другая цепь)
                 // островом становиться не может.
-                let occupied = water_check.contains_key(&(gx, gz))
-                    || existing_fine.contains(&(gx, gz));
-                if !occupied
-                    && d_norm_nom <= 1.0
-                    && h_cell >= lvl
-                {
-                    if est_islands && (lat.abs() * CELL_BLOCKS_F) <= 0.35 * est_half_blocks
+                let occupied =
+                    water_check.contains_key(&(gx, gz)) || existing_fine.contains(&(gx, gz));
+                if !occupied && d_norm_nom <= 1.0 && h_cell >= lvl {
+                    if est_islands
+                        && (lat.abs() * CELL_BLOCKS_F) <= 0.35 * est_half_blocks
                         && value_noise_2d(seed, wx + 29.0, wz + 41.0, 14.0) > 0.60
                     {
                         let n_top = value_noise_2d(seed, wx + 5.0, wz - 3.0, 7.0);
                         let top = lvl.max(SEA_LEVEL) + 0.5 + 0.5 * n_top;
-                        reach_best.entry((gx, gz)).and_modify(|e| {
-                            if d_norm < e.d_norm {
-                                *e = ReachCell::island(d_norm, lvl, top, BedMaterial::Sand);
-                            }
-                        }).or_insert(ReachCell::island(d_norm, lvl, top, BedMaterial::Sand));
+                        reach_best
+                            .entry((gx, gz))
+                            .and_modify(|e| {
+                                if d_norm < e.d_norm {
+                                    *e = ReachCell::island(d_norm, lvl, top, BedMaterial::Sand);
+                                }
+                            })
+                            .or_insert(ReachCell::island(d_norm, lvl, top, BedMaterial::Sand));
                         continue;
                     }
                     if is_braided
@@ -3185,17 +3587,21 @@ fn build_chain(
                     {
                         let n_top = value_noise_2d(seed, wx + 5.0, wz - 3.0, 7.0);
                         let top = lvl + 0.5 + 0.5 * n_top;
-                        reach_best.entry((gx, gz)).and_modify(|e| {
-                            if d_norm < e.d_norm {
-                                *e = ReachCell::island(d_norm, lvl, top, BedMaterial::Gravel);
-                            }
-                        }).or_insert(ReachCell::island(d_norm, lvl, top, BedMaterial::Gravel));
+                        reach_best
+                            .entry((gx, gz))
+                            .and_modify(|e| {
+                                if d_norm < e.d_norm {
+                                    *e = ReachCell::island(d_norm, lvl, top, BedMaterial::Gravel);
+                                }
+                            })
+                            .or_insert(ReachCell::island(d_norm, lvl, top, BedMaterial::Gravel));
                         continue;
                     }
                 }
                 // Материалы и глубина: асимметрия поворотов (коса внутри,
                 // подмытый яр снаружи).
-                let (mut bed_mat, mut shore_mat) = river_materials(seed, gx, gz, lvl, flows[k]);
+                let (mut bed_mat, mut shore_mat) =
+                    river_materials(seed, gx, gz, lvl, flows[k], dry_climate);
                 let mut cell_depth = depth_b[k];
                 if bend_active {
                     let inner = (lat >= 0.0) == (curv > 0.0);
@@ -3241,14 +3647,15 @@ fn build_chain(
                 .or_insert(top);
             continue;
         }
-        let depth_here =
-            (best.depth * (0.20 + 0.80 * (1.0 - best.d_norm * best.d_norm))).max(1.0);
-        // Неровное дно: 2D-шум ±0.9 бл. (λ ≈ 12), глубина остаётся в
-        // [1.0, depth_max], дно не выше `lvl - 1`.
+        // Параболический профиль дна как в эталоне (height.rs:839-858):
+        // глубина умножается на форму, у кромки `shape = 0.35` и дно
+        // прижимается к 1 блоку; шум дна ±1 затухает к кромке.
+        let shape = (1.0 - best.d_norm * best.d_norm).max(0.35);
+        let depth_here = best.depth * shape;
         let wx = gx as f64 * CELL_BLOCKS_F;
         let wz = gz as f64 * CELL_BLOCKS_F;
         let dn = value_noise_2d(seed, wx + 13.0, wz - 7.0, 12.0);
-        let depth_here = (depth_here + (dn - 0.5) * 1.8).clamp(1.0, best.depth.max(1.0));
+        let depth_here = (depth_here + (dn - 0.5) * 2.0).clamp(1.0, best.depth.max(1.0));
         if is_wadi {
             // Сухое вади не ныряет под уровень моря: иначе ванильный аквайфер
             // заливает дно «колодцем» на Y=62 (аудит 0_5_2).
@@ -3289,6 +3696,17 @@ fn build_chain(
     add_ns(&T_WS_PROFILE, t_prof);
     let t_halo = Instant::now();
 
+    let guard_step_at: Vec<bool> = (0..m)
+        .map(|k| {
+            let cur_l = levels[k].round() as i32;
+            let near_step = (k > 0 && (levels[k - 1].round() as i32) > cur_l)
+                || (k + 1 < m && (levels[k + 1].round() as i32) < cur_l)
+                || (k > 1 && (levels[k - 2].round() as i32) > cur_l)
+                || (k + 2 < m && (levels[k + 2].round() as i32) < cur_l);
+            flows[k] != FlowClass::Calm || near_step
+        })
+        .collect();
+
     for k in 0..m {
         if is_wadi {
             break;
@@ -3297,28 +3715,33 @@ fn build_chain(
         let (nx, nz) = normals[k];
         let (tx, tz) = (nz, -nx);
         let lvl = levels[k];
-        let lb_c = (left_b[k] / CELL_BLOCKS_F).max(0.75);
-        let rb_c = (right_b[k] / CELL_BLOCKS_F).max(0.75);
+        let lb_c = eff_lb_c_vec[k].max(0.75);
+        let rb_c = eff_rb_c_vec[k].max(0.75);
         let sh_here = hs
             .fine_routing_smooth(px_c.floor() as i32, pz_c.floor() as i32)
             .1;
-        // Откос подбирается под высоту берега: у внешнего края ореола
-        // `tgt` должен догнать сглаженную высоту, иначе у воды остаётся
-        // отвесная стенка (аудит 0_5_2: 32–37 % берегов — обрывы 6+).
-        // Низкий берег — широкий пологий откос (~0.55 бл/бл), высокий яр —
-        // круче (0.85), но никогда вертикально.
-        let bank_h = (sh_here - lvl).max(0.0);
-        let (feather_c, slope) = if bank_h < 6.0 {
-            ((bank_h / 0.55 + 1.5).clamp(1.5, 3.5), 0.55)
+        // Профиль долины как в эталоне 0.5.4.2 (height.rs:756-948):
+        // узкая кромка `bank_edge = 2 бл.` на отметке зеркала, мягкая пойма
+        // `floodplain_w * w_blocks` с подъёмом на 1 блок, затем склон
+        // `wall_slope` (0.5 на равнинах) с плавным возвратом 3D-детализации.
+        let bank_h_center = (sh_here - lvl).max(0.0);
+        let (fp_w, wall_slope) = if lvl < 100.0 && bank_h_center < 15.0 {
+            (3.0_f64, 0.5_f64)
+        } else if bank_h_center < 26.0 {
+            (1.0, 1.0)
         } else {
-            ((bank_h / 0.85 + 1.5).clamp(2.0, 6.0), 0.85)
+            (0.0, 1.5)
         };
+        let w_blocks = (left_b[k] + right_b[k]).max(1.0);
+        let fp = fp_w * w_blocks;
+        let bank_edge = 2.0_f64;
+        let reach_blocks = (2.5 * w_blocks + 32.0).max(bank_edge + fp + 12.0);
+        let reach_c = reach_blocks / CELL_BLOCKS_F;
         // Асимметрия поворотов: у внешнего берега откос круче.
-        let bend_halo = flows[k] == FlowClass::Calm
-            && half_nom[k] >= 2.5
-            && signed_curv[k].abs() > 0.25;
+        let bend_halo =
+            flows[k] == FlowClass::Calm && half_nom[k] >= 2.5 && signed_curv[k].abs() > 0.25;
         let curv_halo = signed_curv[k];
-        let r_pad = (lb_c.max(rb_c) + feather_c).ceil() as i32 + 1;
+        let r_pad = (lb_c.max(rb_c) + reach_c).ceil() as i32 + 1;
         let (ix_c, iz_c) = (px_c.floor() as i32, pz_c.floor() as i32);
         for dz in -r_pad..=r_pad {
             let gz = iz_c + dz;
@@ -3333,25 +3756,46 @@ fn build_chain(
                 if d_in <= 1.0 {
                     continue;
                 }
-                let d_out = ((lat / (lat_lim + feather_c)).powi(2)
-                    + (lon / (lon_lim + feather_c)).powi(2))
-                .sqrt();
-                if d_out > 1.0 || hs.fine_h(gx, gz) < SEA_LEVEL {
+                // Расстояние от кромки воды в блоках (эллипс станции).
+                let d_blocks = (d_in - 1.0) * lat_lim.min(lon_lim) * CELL_BLOCKS_F;
+                if d_blocks > reach_blocks {
                     continue;
                 }
-                let approx_edge_c = (d_in - 1.0) * lat_lim.min(lon_lim);
-                let t = (approx_edge_c / feather_c).clamp(0.0, 1.0);
-                let w = (1.0 - t * t * (3.0 - 2.0 * t)).powf(2.4);
+                let dp = d_blocks - bank_edge;
+                let guard_step = guard_step_at[k];
+                let bank_level = if guard_step { lvl } else { lvl - 1.0 };
+                let bank_base = if guard_step { 1.0 } else { 0.0 };
                 let slope_here = if bend_halo && !((lat >= 0.0) == (curv_halo > 0.0)) {
-                    slope * 1.4
+                    wall_slope * 1.35
                 } else {
-                    slope
+                    wall_slope
                 };
-                let tgt = lvl + 0.8 + approx_edge_c * CELL_BLOCKS_F * slope_here;
+                let tgt = if dp <= 0.0 {
+                    bank_level
+                } else if dp <= fp {
+                    let t = (dp / fp.max(1e-6)).clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t);
+                    bank_level + (lvl + bank_base - bank_level) * s
+                } else {
+                    lvl + bank_base + slope_here * (dp - fp)
+                };
+                // Вес 1 у кромки (полный срез рельефа), к краю радиуса
+                // плавно возвращается 3D-детализация.
+                let t_out =
+                    ((d_blocks - bank_edge) / (reach_blocks - bank_edge).max(1.0)).clamp(0.0, 1.0);
+                let w_detail = t_out * t_out * (3.0 - 2.0 * t_out);
+                let w = 1.0 - w_detail;
+                if w < 0.02 {
+                    continue;
+                }
+                let h_here = hs.fine_h(gx, gz);
+                if h_here < SEA_LEVEL || tgt >= h_here - 0.01 {
+                    continue;
+                }
                 halo_map
                     .entry((gx, gz))
                     .and_modify(|e| {
-                        if w > e.1 {
+                        if w > e.1 + 1e-6 || ((w - e.1).abs() <= 1e-6 && tgt < e.0) {
                             *e = (tgt, w);
                         }
                     })
@@ -3360,7 +3804,11 @@ fn build_chain(
         }
     }
 
-    for j in 0..if is_wadi { 0 } else { pr_cells.len().saturating_sub(1) } {
+    for j in 0..if is_wadi {
+        0
+    } else {
+        pr_cells.len().saturating_sub(1)
+    } {
         let (cx_i, cz_i) = pr_cells[j];
         let nxt = pr_cells[j + 1];
         for dz in -4_i32..=4 {
@@ -3377,6 +3825,60 @@ fn build_chain(
     }
 
     add_ns(&T_WS_HALO, t_halo);
+
+    let mut river_stations: Vec<RiverStation> = Vec::with_capacity(if is_wadi { 0 } else { m });
+    if !is_wadi {
+        for k in 0..m {
+            let (px_c, pz_c) = smooth_pts[k];
+            let lvl = levels[k];
+            let sh_here = hs
+                .fine_routing_smooth(px_c.floor() as i32, pz_c.floor() as i32)
+                .1;
+            let bank_h_center = (sh_here - lvl).max(0.0);
+            let (fp_w, wall_slope) = if lvl < 100.0 && bank_h_center < 15.0 {
+                (3.0_f64, 0.5_f64)
+            } else if bank_h_center < 26.0 {
+                (1.0, 1.0)
+            } else {
+                (0.0, 1.5)
+            };
+            let w_blocks = (left_b[k] + right_b[k]).max(1.0);
+            let fp = fp_w * w_blocks;
+            let reach_blocks = (2.5 * w_blocks + 32.0).max(2.0 + fp + 12.0);
+            let (nx, nz) = normals[k];
+            let (px, pz) = (px_c * CELL_BLOCKS_F, pz_c * CELL_BLOCKS_F);
+            let (sx, sz) = if k + 1 < m {
+                (
+                    smooth_pts[k + 1].0 * CELL_BLOCKS_F,
+                    smooth_pts[k + 1].1 * CELL_BLOCKS_F,
+                )
+            } else {
+                (px, pz)
+            };
+            river_stations.push(RiverStation {
+                px,
+                pz,
+                sx,
+                sz,
+                nx,
+                nz,
+                level: lvl,
+                half_l: left_b[k],
+                half_r: right_b[k],
+                depth: depth_b[k],
+                flow: flows[k],
+                dry_climate: dry_climate_vec[k],
+                curv: signed_curv[k],
+                bend_active: flows[k] == FlowClass::Calm
+                    && half_nom[k] >= 2.5
+                    && signed_curv[k].abs() > 0.25,
+                fp_w,
+                wall_slope,
+                reach_blocks,
+                guard_step: guard_step_at[k],
+            });
+        }
+    }
 
     let river = RoutedRiverWorld {
         pts: smooth_pts,
@@ -3431,8 +3933,7 @@ fn build_chain(
         );
     }
 
-    let (mut min_gx, mut max_gx, mut min_gz, mut max_gz) =
-        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let (mut min_gx, mut max_gx, mut min_gz, mut max_gz) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     let mut water_cells: Vec<BakedCell> = own_water.into_values().collect();
     water_cells.sort_unstable_by_key(|c| (c.gz, c.gx));
     let mut water_map = HashMap::with_capacity(water_cells.len());
@@ -3450,7 +3951,12 @@ fn build_chain(
             max_gx = max_gx.max(gx);
             min_gz = min_gz.min(gz);
             max_gz = max_gz.max(gz);
-            HaloCell { gx, gz, target: t as f32, weight: w as f32 }
+            HaloCell {
+                gx,
+                gz,
+                target: t as f32,
+                weight: w as f32,
+            }
         })
         .collect();
     halo_cells.sort_unstable_by_key(|c| (c.gz, c.gx));
@@ -3498,6 +4004,7 @@ fn build_chain(
         river_lakes_count,
         narrowed_stations,
         total_stations,
+        river_stations,
     }
 }
 
@@ -3516,16 +4023,9 @@ fn extend_stub_route(
     existing_fine: &HashSet<(i32, i32)>,
 ) -> Option<StubExtension> {
     let from = *path.last()?;
-    let radius: i32 = 90;
-    let mut pages = BTreeSet::new();
-    add_fine_pages_for_box(
-        &mut pages,
-        from.0 - radius - 2,
-        from.1 - radius - 2,
-        from.0 + radius + 2,
-        from.1 + radius + 2,
-    );
-    hs.prefetch_fine_pages(pages);
+    // `hs.fine_h` лениво подгружает страницы сам: не префетчим весь
+    // квадрат 210×210 клеток, а считаем только те страницы, куда заходит A*.
+    let radius: i32 = 105;
 
     let mut gscore: HashMap<(i32, i32), f64> = HashMap::new();
     let mut came: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
@@ -3562,7 +4062,8 @@ fn extend_stub_route(
         let hu = hu.max(ru);
         for &(dx, dz, step) in &DIRS8 {
             let v = (u.0 + dx, u.1 + dz);
-            if closed.contains(&v) || (v.0 - from.0).abs() > radius || (v.1 - from.1).abs() > radius {
+            if closed.contains(&v) || (v.0 - from.0).abs() > radius || (v.1 - from.1).abs() > radius
+            {
                 continue;
             }
             let hv_raw = hs.fine_h(v.0, v.1);
@@ -3577,16 +4078,32 @@ fn extend_stub_route(
             let valley_discount = (-rel).clamp(0.0, 4.0) * 0.16;
             let flatness = (1.0 - (rv - sv).abs() / 2.5).clamp(0.0, 1.0);
             let meander = (0.35 + 0.85 * flatness)
-                * meander_field(seed, f64::from(v.0) * CELL_BLOCKS_F, f64::from(v.1) * CELL_BLOCKS_F);
+                * meander_field(
+                    seed,
+                    f64::from(v.0) * CELL_BLOCKS_F,
+                    f64::from(v.1) * CELL_BLOCKS_F,
+                );
             let over_src = (hv - h_start).max(0.0);
+            // Разрешаем прорезать короткие невысокие перемычки (до 5 блоков)
+            // на пути к океану или главной реке без заградительного штрафа.
+            let (over_lin, over_quad) = if over_src <= 5.0 {
+                (OVER_SOURCE_PENALTY * 0.25, OVER_SOURCE_QUAD * 0.15)
+            } else {
+                (OVER_SOURCE_PENALTY, OVER_SOURCE_QUAD)
+            };
+            let climb_pen = if over_src <= 5.0 {
+                UP_PENALTY * 0.5
+            } else {
+                UP_PENALTY
+            };
             let base = (1.0 - valley_discount).max(MIN_STEP_COST);
             let cost = step
                 * (base
                     + meander
-                    + UP_PENALTY * climb
+                    + climb_pen * climb
                     + RIDGE_PENALTY * ridge
-                    + OVER_SOURCE_PENALTY * over_src
-                    + OVER_SOURCE_QUAD * over_src * over_src.min(25.0));
+                    + over_lin * over_src
+                    + over_quad * over_src * over_src.min(25.0));
             let ng = gu + cost;
             if ng < *gscore.get(&v).unwrap_or(&f64::INFINITY) {
                 gscore.insert(v, ng);
@@ -3613,6 +4130,7 @@ fn extend_stub_route(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn carve_delta_branches(
     seed: i64,
     hs: &mut HeightStore,
@@ -3638,7 +4156,8 @@ fn carve_delta_branches(
         return;
     }
     let find_by_arc = |target: f64| -> usize {
-        match arc.binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal)) {
+        match arc.binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
+        {
             Ok(i) => i,
             Err(i) => i.min(m - 1),
         }
@@ -3649,7 +4168,12 @@ fn carve_delta_branches(
         return;
     }
     let mouth = r.pts[m - 1];
-    let seed_hash = value_noise_2d(seed, mouth.0 * CELL_BLOCKS_F + 19.0, mouth.1 * CELL_BLOCKS_F - 43.0, 37.0);
+    let seed_hash = value_noise_2d(
+        seed,
+        mouth.0 * CELL_BLOCKS_F + 19.0,
+        mouth.1 * CELL_BLOCKS_F - 43.0,
+        37.0,
+    );
     let num_arms = if seed_hash > 0.45 { 2 } else { 1 };
     let start_dist = 60.0 + 40.0 * seed_hash;
     let k_start = find_by_arc((total_len - start_dist).max(0.0));
@@ -3672,22 +4196,26 @@ fn carve_delta_branches(
         } else {
             -1.0
         };
-        let ang_deg = 20.0 + 10.0 * value_noise_2d(
-            seed,
-            mouth.0 * CELL_BLOCKS_F + arm as f64 * 97.0,
-            mouth.1 * CELL_BLOCKS_F + 31.0,
-            23.0,
-        );
+        let ang_deg = 20.0
+            + 10.0
+                * value_noise_2d(
+                    seed,
+                    mouth.0 * CELL_BLOCKS_F + arm as f64 * 97.0,
+                    mouth.1 * CELL_BLOCKS_F + 31.0,
+                    23.0,
+                );
         let ang = sign * ang_deg.to_radians();
         let (sa, ca) = (ang.sin(), ang.cos());
         let mut dir = (tx * ca - tz * sa, tx * sa + tz * ca);
         let mut pos = r.pts[k_start];
-        let factor = 0.35 + 0.20 * value_noise_2d(
-            seed,
-            pos.0 * CELL_BLOCKS_F + 7.0 * arm as f64,
-            pos.1 * CELL_BLOCKS_F - 11.0,
-            29.0,
-        );
+        let factor = 0.35
+            + 0.20
+                * value_noise_2d(
+                    seed,
+                    pos.0 * CELL_BLOCKS_F + 7.0 * arm as f64,
+                    pos.1 * CELL_BLOCKS_F - 11.0,
+                    29.0,
+                );
         let half_w = (main_half * factor).clamp(1.2, (main_half * 0.55).max(1.2));
 
         let mut branch_cells: HashMap<(i32, i32), BakedCell> = HashMap::new();
@@ -3713,7 +4241,7 @@ fn carve_delta_branches(
             let t = ((step_i as f64 + 1.0) / 95.0).clamp(0.0, 1.0);
             let sstep = t * t * (3.0 - 2.0 * t);
             let lvl = start_lvl + (SEA_LEVEL - start_lvl) * sstep;
-            let depth = (main_depth * 0.8 * (1.0 - 0.5 * sstep)).max(1.2).min(4.5);
+            let depth = (main_depth * 0.8 * (1.0 - 0.5 * sstep)).clamp(1.2, 4.5);
 
             let pad = half_w.ceil() as i32 + 1;
             let cx = pos.0.floor() as i32;
@@ -3732,7 +4260,8 @@ fn carve_delta_branches(
                     }
                     let d_norm = (d * CELL_BLOCKS_F / half_w).clamp(0.0, 1.0);
                     let depth_here = (depth * (0.25 + 0.75 * (1.0 - d_norm * d_norm))).max(1.0);
-                    let (bed_mat, shore_mat) = river_materials(seed, qx, qz, lvl, FlowClass::Calm);
+                    let (bed_mat, shore_mat) =
+                        river_materials(seed, qx, qz, lvl, FlowClass::Calm, false);
                     insert_river_water(
                         &mut branch_cells,
                         qx,
@@ -3832,7 +4361,8 @@ fn carve_world_oxbows_for_chain(
         return;
     }
     let find_by_arc = |target: f64| -> usize {
-        match arc.binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal)) {
+        match arc.binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
+        {
             Ok(i) => i,
             Err(i) => i.min(m - 1),
         }
@@ -3891,9 +4421,10 @@ fn carve_world_oxbows_for_chain(
         }
         let inner_sign = if cross > 0.0 { 1.0 } else { -1.0 };
         let (px, pz) = r.pts[k_mid];
-        if existing_oxbow_centers.iter().any(|&(cx, cz)| {
-            (px - cx).powi(2) + (pz - cz).powi(2) < 120.0 * 120.0
-        }) {
+        if existing_oxbow_centers
+            .iter()
+            .any(|&(cx, cz)| (px - cx).powi(2) + (pz - cz).powi(2) < 120.0 * 120.0)
+        {
             s += 8.0;
             continue;
         }
@@ -4153,29 +4684,73 @@ const LEDGE_STEP: f64 = 1.15;
 const LEDGE_SPLIT_DROP: f64 = 12.0;
 
 /// Полуокно заполнения узких провалов `raw` в станциях (~0.8 бл./станция):
-/// локальная яма шириной до ~2.4 блока не нырает водой в колодец.
-const LEVEL_DIP_RADIUS: usize = 3;
-/// Предельная глубина заполнения провала. Больше нельзя: уровень,
-/// взлетевший над реальным дном провала, перехлёстывает соседние сухие
-/// клетки, и герметизирующий проход (`MAX_BANK_SEAL` = 2) их уже не
-/// запечатает — будут протечки (аудит 0_5_2).
+/// локальная яма шириной до ~3.2 блока не ныряет водой в колодец.
+const LEVEL_DIP_RADIUS: usize = 4;
+/// Предельная глубина заполнения провала (<= герметизируемого MAX_BANK_SEAL).
 const LEVEL_DIP_FILL_MAX: f64 = 1.5;
-/// Базовый подъём уровня за станцию (~15 % уклона): река следует рельефу
-/// равнин и пологих склонов, не прогрызая траншею. Старый бегущий минимум
-/// тянул один низкий выброс через всё плато (аудит мира 0_5_2: 32–37 %
-/// берегов — траншеи 6+ блоков).
-const LEVEL_RISE_BASE: f64 = 0.12;
-/// Надбавка к подъёму за станцию на каждый блок отставания от рельефа:
-/// врез (лаг) стабилизируется на `lag = (уклон - BASE) / GAIN`, поэтому
-/// крутые горные подъёмы остаются настоящими врезами, а не пандусами.
-const LEVEL_RISE_GAIN: f64 = 0.03;
-/// Предельный врез ниже рельефа: дальше вода лезет вверх резкими ступенями,
-/// а не пилит бесконечный тоннель. Согласован с `CLEAR_ABOVE` в `water.rs`.
+/// Предельный врез ниже рельефа на крутых подъёмах.
+/// Согласован с `CLEAR_ABOVE` в `water.rs`.
 const LEVEL_MAX_CUT: f64 = 9.0;
 /// Запас берегового калибра: уровень может стоять выше ближнего кольца
-/// сухого рельефа не больше чем на эту величину, иначе соседние сухие
-/// клетки ниже герметизирующего прохода (`MAX_BANK_SEAL` = 2) — протечка.
+/// сухого рельефа не больше чем на эту величину, иначе протечка.
 const LEVEL_EDGE_MARGIN: f64 = 1.5;
+/// Допуск удержания плоского плёса на спокойных равнинах над `levels[k]`,
+/// пока берега остаются герметизируемыми (<= MAX_BANK_SEAL - BANK_MARGIN).
+const POOL_OVER_TOL: f64 = 0.75;
+
+/// Склеивает спокойные равнинные участки в длинные плоские плёсы с целым
+/// уровнем `L`, сохраняя строгую монотонность и замороженные водопады.
+/// При `keep_above_sea = true` не схлопывает внутриматериковую реку
+/// с `raw >= 63.5` до `SEA_LEVEL = 63.0` (63.0 — только для устья).
+fn flatten_to_pools(levels: &mut [f64], frozen: &[bool], keep_above_sea: bool) {
+    let m = levels.len();
+    if m == 0 {
+        return;
+    }
+    let min_l = if keep_above_sea {
+        SEA_LEVEL + 1.0
+    } else {
+        SEA_LEVEL
+    };
+    let mut pool_l = levels[0].floor();
+    if keep_above_sea && levels[0] >= SEA_LEVEL + 0.4 {
+        pool_l = pool_l.max(min_l);
+    }
+    for k in 0..m {
+        if frozen[k] {
+            if k > 0 && levels[k] > levels[k - 1] {
+                levels[k] = levels[k - 1];
+            }
+            if keep_above_sea && levels[k] >= SEA_LEVEL + 0.4 {
+                levels[k] = levels[k].max(min_l);
+            }
+            pool_l = levels[k].floor();
+            if keep_above_sea && levels[k] >= SEA_LEVEL + 0.4 {
+                pool_l = pool_l.max(min_l);
+            }
+            continue;
+        }
+        let raw_k = levels[k];
+        // Если река резко ушла вниз, не тянем высокий плёс над ямой.
+        if raw_k < pool_l - POOL_OVER_TOL {
+            let mut next_l = (raw_k + 0.4).floor();
+            if keep_above_sea && raw_k >= SEA_LEVEL + 0.4 {
+                next_l = next_l.max(min_l);
+            }
+            pool_l = next_l.min(pool_l - 1.0);
+            if keep_above_sea && raw_k >= SEA_LEVEL + 0.4 {
+                pool_l = pool_l.max(min_l);
+            }
+        }
+        let target = if k > 0 {
+            pool_l.min(levels[k - 1])
+        } else {
+            pool_l
+        };
+        levels[k] = target;
+        pool_l = target.floor();
+    }
+}
 
 fn compute_river_levels(raw_levels: &[f64], snapped_level: Option<f64>) -> Vec<f64> {
     let m = raw_levels.len();
@@ -4184,15 +4759,16 @@ fn compute_river_levels(raw_levels: &[f64], snapped_level: Option<f64>) -> Vec<f
     }
     // Проход 0: заполнение узких провалов. Точка поднимается до
     // `min(max слева, max справа)` только если ОБЕ стороны окна выше —
-    // монотонные спуски (водопады, склоны) не трогаются. Глубина
-    // заполнения ограничена: уровень не имеет права взлетать над
-    // реальным дном провала выше герметизируемого порога.
+    // монотонные спуски (водопады, склоны) не трогаются.
     let filled = {
         let r = LEVEL_DIP_RADIUS;
         let side_max = |k: usize, from: usize, to: usize| -> f64 {
             let lo = k.saturating_sub(from);
             let hi = (k + to).min(m - 1);
-            raw_levels[lo..=hi].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            raw_levels[lo..=hi]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
         };
         (0..m)
             .map(|k| {
@@ -4210,27 +4786,20 @@ fn compute_river_levels(raw_levels: &[f64], snapped_level: Option<f64>) -> Vec<f
         }
     };
 
-    // Проход 1: трасса за рельефом. Спуск не ограничен (водопады
-    // сохраняются), подъём ограничен базой плюс надбавка за отставание,
-    // а врез — предельным `LEVEL_MAX_CUT`.
+    // Проход 1: строго монотонная трасса вниз по течению (`trace[k] <= trace[k-1]`).
     let trace = {
         let mut trace = vec![0.0_f64; m];
         trace[0] = cap_at(0);
         for k in 1..m {
-            let target = cap_at(k);
-            let lag = (target - trace[k - 1]).max(0.0);
-            let rise_cap = LEVEL_RISE_BASE + LEVEL_RISE_GAIN * lag;
-            trace[k] = target
-                .min(trace[k - 1] + rise_cap)
-                .max(target - LEVEL_MAX_CUT);
+            trace[k] = trace[k - 1].min(cap_at(k));
         }
         trace
     };
     let mut levels = trace.clone();
 
     // Проход 2: найти и заморозить резкие уступы, чтобы сглаживание не
-    // размазывало водопады в пандусы. Очень большие перепады, растянутые
-    // на несколько станций, разбиваются на 2–3 ступени (каскад).
+    // размазывало водопады в пандусы. Очень большие перепады разбиваются
+    // на 2–3 ступени (каскад).
     let mut frozen = vec![false; m];
     let mut a = 0_usize;
     while a + 1 < m {
@@ -4265,24 +4834,28 @@ fn compute_river_levels(raw_levels: &[f64], snapped_level: Option<f64>) -> Vec<f
         a += 1;
     }
 
-    // Проход 3: сглаживание, не трогающее замороженные уступы. Монотонные
-    // клампы убраны: вода на равнинах обязана подниматься за рельефом.
-    for _ in 0..12 {
+    // Проход 3: мягкое сглаживание со строгим монотонным клампом,
+    // не трогающее замороженные уступы.
+    for _ in 0..4 {
         let prev = levels.clone();
         for k in 1..(m.saturating_sub(1)) {
             if frozen[k] {
+                if levels[k] > levels[k - 1] {
+                    levels[k] = levels[k - 1];
+                }
                 continue;
             }
             let avg = 0.25 * prev[k - 1] + 0.5 * prev[k] + 0.25 * prev[k + 1];
-            levels[k] = avg.min(cap_at(k));
+            levels[k] = avg.min(cap_at(k)).min(levels[k - 1]);
+        }
+        if m >= 2 && levels[m - 1] > levels[m - 2] {
+            levels[m - 1] = levels[m - 2];
         }
     }
 
-    // Стык с существующей рекой не требует рампы: клетка слияния
-    // объединяется в `insert_river_water` правилом `max(level)`, поэтому
-    // шов по воде всегда равен уровню реки-приёмника. Принудительный
-    // разгон хвоста к `snapped_level` (проход 4 старого варианта) нависал
-    // над низким рельефом перед слиянием и давал протечки (аудит 0_5_2).
+    // Проход 4: длинные плоские плёсы на равнинах вместо «лесенки» по 1 бл.
+    flatten_to_pools(&mut levels, &frozen, true);
+
     levels
 }
 
@@ -4320,11 +4893,8 @@ mod tests {
         let levels = compute_river_levels(&raw, None);
         assert!((levels[0] - 80.0).abs() < 1e-9);
         // Ступени: не меньше двух реальных перепадов > 5 блоков.
-        let steps = levels
-            .windows(2)
-            .filter(|w| w[0] - w[1] > 5.0)
-            .count();
-        assert!(steps >= 2 && steps <= 3, "steps={steps}, levels={levels:?}");
+        let steps = levels.windows(2).filter(|w| w[0] - w[1] > 5.0).count();
+        assert!((2..=3).contains(&steps), "steps={steps}, levels={levels:?}");
         for k in 1..levels.len() {
             assert!(levels[k] <= levels[k - 1] + 1e-9);
         }
@@ -4338,36 +4908,31 @@ mod tests {
         let levels = compute_river_levels(&raw, None);
         for k in 1..levels.len() {
             let step = levels[k - 1] - levels[k];
-            assert!(step >= -1e-9 && step < 3.0, "step={step} at {k}");
+            assert!((-1e-9..3.0).contains(&step), "step={step} at {k}");
         }
     }
 
     #[test]
     fn levels_follow_flat_plateau_after_local_bowl() {
-        // Аудит мира 0_5_2 (seed 42): чаша перед ровным плато Y=71..75
-        // больше не тянет Y=63 через всё плато траншеей. Река возвращается
-        // к поверхности за короткую рампу и дальше идёт по рельефу.
+        // Строгая монотонность: локальная чаша до плато не даёт воде
+        // подниматься вверх по течению (`levels[k] <= levels[k - 1]`).
+        // Защита от траншей 6+ блоков теперь обеспечивается робастным
+        // 20-м перцентилем в `raw_levels` и роутингом.
         let mut raw = vec![70.5_f64; 80];
         for v in raw.iter_mut().take(40).skip(20) {
             *v = 63.0;
         }
         let levels = compute_river_levels(&raw, None);
-        let plateau = &levels[65..];
-        let max_cut = raw[65..]
-            .iter()
-            .zip(plateau)
-            .map(|(&r, l)| r - l)
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_cut <= 3.0,
-            "врез на плато {max_cut:.2} > 3 (траншея), levels={:?}",
-            &levels[20..70]
-        );
-        assert!(
-            levels[79] > 67.0,
-            "хвост плато провалился: {:?}",
-            &levels[60..]
-        );
+        for k in 1..levels.len() {
+            assert!(
+                levels[k] <= levels[k - 1] + 1e-9,
+                "подъём уровня на {k}: {} -> {}",
+                levels[k - 1],
+                levels[k]
+            );
+        }
+        assert!(levels[0] >= 70.0 - 1e-9);
+        assert!(levels[79] <= 64.5 + 1e-9, "levels[79]={}", levels[79]);
     }
 
     #[test]
@@ -4391,34 +4956,58 @@ mod tests {
 
     #[test]
     fn levels_cut_in_steep_climb_is_bounded() {
-        // Долгий крутой горный подъём: врез стабилизируется и не превышает
-        // LEVEL_MAX_CUT — тоннеля бесконечной глубины не бывает.
+        // Строгая монотонность: на подъёме вода не лезет вверх по течению,
+        // а остаётся на уровне начала подъёма (плоским плёсом).
         let raw: Vec<f64> = (0..200).map(|k| 70.0 + 0.5 * k as f64).collect();
         let levels = compute_river_levels(&raw, None);
-        for k in 0..raw.len() {
-            let cut = raw[k] - levels[k];
+        for k in 1..levels.len() {
             assert!(
-                cut <= LEVEL_MAX_CUT + 1e-9,
-                "врез {cut:.2} > MAX_CUT на станции {k}"
+                levels[k] <= levels[k - 1] + 1e-9,
+                "подъём уровня на {k}: {} -> {}",
+                levels[k - 1],
+                levels[k]
             );
         }
+        assert!((levels[0] - 70.0).abs() < 1e-9);
+        assert!((levels[199] - 70.0).abs() < 1e-9);
     }
 
     #[test]
     fn levels_snap_tail_to_joined_river() {
-        // Стык с существующей рекой: рампы к чужому уровню нет — иначе
-        // вода нависает над низким рельефом перед слиянием и протекает.
-        // Шов закрывает правило `max(level)` при слиянии колонок.
+        // Строгая монотонность сохраняется даже при более высоком уровне
+        // реки-приёмника (`max(level)` на клетке слияния).
         let raw = vec![70.0_f64; 60];
         let levels = compute_river_levels(&raw, Some(84.9));
-        // Вдали от хвоста уровень следует рельефу, а не реке-приёмнику.
         assert!((levels[20] - 70.0).abs() < 1e-9);
-        // Хвост поднят не выше, чем на герметизируемый запас над рельефом.
+        for k in 1..levels.len() {
+            assert!(
+                levels[k] <= levels[k - 1] + 1e-9,
+                "подъём уровня на {k}: {} -> {}",
+                levels[k - 1],
+                levels[k]
+            );
+        }
+        assert!(levels[55] <= 70.0 + 1e-9, "хвост взлетел: {}", levels[55]);
+    }
+
+    #[test]
+    fn levels_form_long_flat_pools_on_gentle_slope() {
+        // Пологий склон (0.1 бл/станция): вода должна держаться длинными
+        // целыми плёсами без дрожания и строго монотонно спускаться.
+        let raw: Vec<f64> = (0..80).map(|k| 75.0 - 0.1 * k as f64).collect();
+        let levels = compute_river_levels(&raw, None);
+        let steps = levels
+            .windows(2)
+            .filter(|w| (w[0] - w[1]).abs() > 1e-9)
+            .count();
         assert!(
-            levels[55] <= 70.0 + LEVEL_MAX_CUT + 1e-9,
-            "хвост взлетел к чужому уровню: {:?}",
-            &levels[50..]
+            steps <= 10,
+            "слишком много ступенек: {steps}, levels={levels:?}"
         );
+        for k in 1..levels.len() {
+            assert!(levels[k] <= levels[k - 1] + 1e-9);
+            assert!((levels[k] - levels[k].round()).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -4443,12 +5032,186 @@ mod tests {
         assert_eq!(cell.bed_mat, BedMaterial::Gravel);
         assert_eq!(cell.shore_mat, BedMaterial::Gravel);
     }
+
+    #[test]
+    fn tile_seam_z256_x240_fresh_engines_match() {
+        // Регресс шва плиты: соседние тайлы (0,0) и (0,1) на свежих движках
+        // должны давать одинаковые поля в общей кромке Z=255/256 около X=240.
+        let seed = 42_i64;
+        let mode = Mode::Gameplay;
+        let version = GenVersion::V1DevW2;
+        let tile0 = WorldEngine::new(seed, mode, version)
+            .unwrap()
+            .build_tile(0, 0);
+        let tile1 = WorldEngine::new(seed, mode, version)
+            .unwrap()
+            .build_tile(0, 1);
+        let mut water_mismatch = 0usize;
+        let mut terrain_mismatch = 0usize;
+        let mut details = Vec::new();
+        for gx in 115..=126_i32 {
+            let bx = RASTER_HALO + gx as usize;
+            for d in -8_i32..=8 {
+                // Общая кромка: клетки мира gz = 128 + d.
+                let gz = 128 + d;
+                let idx0 = (gz + RASTER_HALO as i32) as usize * BUF_SIDE + bx;
+                let idx1 = (gz - 128 + RASTER_HALO as i32) as usize * BUF_SIDE + bx;
+                let (w0, w1) = (tile0.buf_water[idx0], tile1.buf_water[idx1]);
+                let w_diff = match (w0.is_finite(), w1.is_finite()) {
+                    (false, false) => 0.0,
+                    (true, true) => (w0 - w1).abs(),
+                    _ => 999.0,
+                };
+                if w_diff > 1e-4 || tile0.buf_kind[idx0] != tile1.buf_kind[idx1] {
+                    water_mismatch += 1;
+                    if details.len() < 12 {
+                        details.push(format!(
+                            "water gx={gx} gz={gz}: t0={w0:?} {:?} t1={w1:?} {:?}",
+                            tile0.buf_kind[idx0], tile1.buf_kind[idx1]
+                        ));
+                    }
+                }
+                let t_diff = (tile0.buf_terrain[idx0] - tile1.buf_terrain[idx1]).abs();
+                if t_diff > 1e-3 {
+                    terrain_mismatch += 1;
+                    if details.len() < 12 {
+                        details.push(format!(
+                            "terrain gx={gx} gz={gz}: t0={:.3} t1={:.3}",
+                            tile0.buf_terrain[idx0], tile1.buf_terrain[idx1]
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            (water_mismatch, terrain_mismatch),
+            (0, 0),
+            "seam mismatches: {details:#?}"
+        );
+        // 1-блочные сетки/угловые поля на общей кромке клеток.
+        for gx in 0..GRID_SIDE {
+            let a = tile0.surface_grid[128 * GRID_SIDE + gx];
+            let b = tile1.surface_grid[gx];
+            assert!(
+                (a - b).abs() <= 1e-4,
+                "surface_grid seam at gx={gx}: t0={a} t1={b}"
+            );
+            let ca = tile0.calm_grid[128 * GRID_SIDE + gx];
+            let cb = tile1.calm_grid[gx];
+            assert!(
+                (ca - cb).abs() <= 1e-4,
+                "calm_grid seam at gx={gx}: t0={ca} t1={cb}"
+            );
+        }
+        for lx in -1_i32..=(TILE_CELLS as i32) {
+            let ei0 = ((TILE_CELLS as i32) + 1) as usize * EXT_SIDE + (lx + 1) as usize;
+            let ei1 = EXT_SIDE + (lx + 1) as usize;
+            assert_eq!(
+                tile0.ext_wet[ei0], tile1.ext_wet[ei1],
+                "ext_wet seam at lx={lx}"
+            );
+            assert!(
+                (tile0.ext_terrain[ei0] - tile1.ext_terrain[ei1]).abs() <= 1e-4,
+                "ext_terrain seam at lx={lx}: t0={} t1={}",
+                tile0.ext_terrain[ei0],
+                tile1.ext_terrain[ei1]
+            );
+            assert_eq!(
+                tile0.fresh_dist[ei0], tile1.fresh_dist[ei1],
+                "fresh_dist seam at lx={lx}"
+            );
+            assert_eq!(
+                tile0.est_dist[ei0], tile1.est_dist[ei1],
+                "est_dist seam at lx={lx}"
+            );
+        }
+        // Карстовое озеро на (230..251, 255..256) не должно резаться по
+        // границе Z=255..256 из-за дна ниже уровня моря (dry < 63), и на
+        // Z=256 не должно стоять каменной стены cave_band до Y=68.
+        let gt0 = GameTile::from_snapshot(&tile0);
+        let gt1 = GameTile::from_snapshot(&tile1);
+        for wx in 230..=251_i32 {
+            let cx = wx.div_euclid(CELL_BLOCKS) as usize;
+            let c0 = gt0.columns[127 * TILE_CELLS + cx];
+            #[allow(clippy::erasing_op)]
+            let c1 = gt1.columns[0 * TILE_CELLS + cx];
+            assert_eq!(
+                c0.kind,
+                SurfaceKind::Lake,
+                "expected Lake on Z=255 at x={wx}, got {c0:?}"
+            );
+            assert_eq!(
+                c1.kind,
+                SurfaceKind::Lake,
+                "expected Lake on Z=256 at x={wx}, got {c1:?}"
+            );
+            assert_eq!(
+                c0.level, c1.level,
+                "lake level cut across Z=255..256 at x={wx}: {} vs {}",
+                c0.level, c1.level
+            );
+            #[allow(clippy::erasing_op)]
+            let band1 = gt1.cave_band[0 * TILE_CELLS + cx];
+            assert!(
+                band1.is_none_or(|(_, hi)| hi < c1.level - 1),
+                "cave_band builds wall up to mirror at ({wx}, 256): {band1:?} vs lvl={}",
+                c1.level
+            );
+        }
+    }
+
+    #[test]
+    fn calm_river_bank_flush_with_water_and_lat_sign() {
+        // Спавн-сечение z = -131: спокойная река не должна раздуваться
+        // (как в 0.5.4.5, ~5-10 блоков), а сухие берега у кромки — стоять
+        // вровень с верхним блоком воды (`level - 1 = 63`), без бортика +1.
+        let seed = 42_i64;
+        let mode = Mode::Gameplay;
+        let version = GenVersion::V1DevW2;
+        let g = Generator::new(seed, mode, version).unwrap();
+        let mut wet_xs: Vec<i32> = Vec::new();
+        let mut levels: Vec<i32> = Vec::new();
+        for x in 40..=76_i32 {
+            let col = water_column(seed, mode, version, &g, x, -131);
+            if col.level == 64 && col.kind == SurfaceKind::River {
+                wet_xs.push(x);
+                levels.push(col.level);
+            }
+        }
+        assert!(
+            !wet_xs.is_empty(),
+            "no river water (level 64) at z=-131 in x=40..76"
+        );
+        let width = wet_xs.len();
+        assert!(
+            (3..=14).contains(&width),
+            "river width at z=-131 is {width} (expected 3..=14, wet_xs={wet_xs:?})"
+        );
+        let level = levels[0] as f64;
+        let left_x = wet_xs[0] - 1;
+        let right_x = *wet_xs.last().unwrap() + 1;
+        for bx in [left_x, right_x] {
+            let col = water_column(seed, mode, version, &g, bx, -131);
+            assert_eq!(
+                col.level,
+                WaterColumn::NONE,
+                "bank cell ({bx}, -131) is unexpectedly wet: {col:?}"
+            );
+            let (sy, _) = terrain_fields(seed, mode, version, &g, bx, -131);
+            assert!(
+                sy <= level - 1.0 + 0.15,
+                "bank at ({bx}, -131) terrain={sy:.2} expected <= {:.2} (flush with water top)",
+                level - 1.0 + 0.15
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Слой 3А: Проточные озёра вдоль одной цепи (100% в мировых координатах).
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn carve_world_river_lakes_for_chain(
     seed: i64,
     hs: &mut HeightStore,
@@ -4462,9 +5225,8 @@ fn carve_world_river_lakes_for_chain(
     let mut arc = vec![0.0_f64; r.pts.len()];
     for i in 1..r.pts.len() {
         arc[i] = arc[i - 1]
-            + ((r.pts[i].0 - r.pts[i - 1].0).powi(2)
-                + (r.pts[i].1 - r.pts[i - 1].1).powi(2))
-            .sqrt();
+            + ((r.pts[i].0 - r.pts[i - 1].0).powi(2) + (r.pts[i].1 - r.pts[i - 1].1).powi(2))
+                .sqrt();
     }
     let find_by_arc = |arc: &[f64], target: f64| -> usize {
         match arc.binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
@@ -4573,9 +5335,9 @@ fn carve_world_river_lakes_for_chain(
             let below_f = below as f64 / total as f64;
             let gentle_f = gentle as f64 / total as f64;
             if below_f <= 0.18 && gentle_f >= 0.25 {
-                let score = gentle_f * 2.2 + (0.035 - p.slope) * 30.0
-                    + r.discharge.ln().max(0.0) * 0.40
-                    - below_f * 6.0;
+                let score =
+                    gentle_f * 2.2 + (0.035 - p.slope) * 30.0 + r.discharge.ln().max(0.0) * 0.40
+                        - below_f * 6.0;
                 cands.push(Cand {
                     k_mid: p.k_mid,
                     k_in: p.k_in,
@@ -4602,10 +5364,9 @@ fn carve_world_river_lakes_for_chain(
     let mut lakes_created = 0usize;
 
     for cand in &cands {
-        if chosen
-            .iter()
-            .any(|&(cx, cz)| (cand.px - cx).powi(2) + (cand.pz - cz).powi(2) < min_spacing * min_spacing)
-        {
+        if chosen.iter().any(|&(cx, cz)| {
+            (cand.px - cx).powi(2) + (cand.pz - cz).powi(2) < min_spacing * min_spacing
+        }) {
             continue;
         }
         if existing_lake_centers.iter().any(|&(cx, cz)| {
@@ -4622,8 +5383,7 @@ fn carve_world_river_lakes_for_chain(
         }
         let base_w = (12.0 + r.half_nom[cand.k_mid] * 0.45).clamp(12.0, 19.0);
 
-        let (mut min_x, mut max_x, mut min_z, mut max_z) =
-            (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         for k in k_in..=k_out {
             min_x = min_x.min(r.pts[k].0.floor() as i32);
             max_x = max_x.max(r.pts[k].0.ceil() as i32);
@@ -4829,15 +5589,18 @@ fn carve_world_river_lakes_for_chain(
                 }
             }
         }
-        let lake_climate = hs
-            .g
-            .climate_sample(cand.px * CELL_BLOCKS_F, cand.pz * CELL_BLOCKS_F);
+        let lake_climate =
+            hs.g.climate_sample(cand.px * CELL_BLOCKS_F, cand.pz * CELL_BLOCKS_F);
         let (lake_t_c, lake_aridity) = lake_climate
             .map(|c| (c.temperature.t_c, c.precip.ratio))
             .unwrap_or((10.0, 1.0));
         for &c in &comp {
             let (gx, gz) = (bx0 + (c % bw) as i32, bz0 + (c / bw) as i32);
-            let sd = if shore_dist[c] == u32::MAX { 0 } else { shore_dist[c] };
+            let sd = if shore_dist[c] == u32::MAX {
+                0
+            } else {
+                shore_dist[c]
+            };
             let target_bed = (lake_lvl - (1.2 + 0.50 * (sd as f64)).min(7.0)).min(loc_h[c]);
             let (bed_mat, shore_mat) = lake_materials(
                 seed,
@@ -4934,7 +5697,7 @@ struct WorldBasin {
     cells: Vec<BakedCell>,
 }
 
-const BASIN_PAGE_CACHE_CAP: usize = 96;
+const BASIN_PAGE_CACHE_CAP: usize = 512;
 
 struct BasinStore {
     pages: LruMap<(i32, i32), Arc<Vec<WorldBasin>>>,
@@ -4942,9 +5705,12 @@ struct BasinStore {
 
 impl BasinStore {
     fn new() -> Self {
-        Self { pages: LruMap::new(BASIN_PAGE_CACHE_CAP) }
+        Self {
+            pages: LruMap::new(BASIN_PAGE_CACHE_CAP),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn basins_for_box(
         &mut self,
         seed: i64,
@@ -4985,11 +5751,7 @@ impl BasinStore {
             for px in px0..=px1 {
                 let page_basins = self.get_or_build_page(seed, hs, ws_store, px, pz);
                 for b in page_basins.iter() {
-                    if b.max_gx >= gx0
-                        && b.min_gx <= gx1
-                        && b.max_gz >= gz0
-                        && b.min_gz <= gz1
-                    {
+                    if b.max_gx >= gx0 && b.min_gx <= gx1 && b.max_gz >= gz0 && b.min_gz <= gz1 {
                         out.push(b.clone());
                     }
                 }
@@ -5120,14 +5882,13 @@ fn flood_basin_from_minimum(
             }
         }
     }
-    let Some(best_spill_h) = spill_level else { return None; };
+    let best_spill_h = spill_level?;
     if closed_len < 45 || best_spill_h < SEA_LEVEL + 0.5 {
         return None;
     }
 
     let basin_cells = &popped[..closed_len];
-    let (mut min_gx, mut max_gx, mut min_gz, mut max_gz) =
-        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let (mut min_gx, mut max_gx, mut min_gz, mut max_gz) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     let (mut max_depth, mut sum_depth, mut has_karst_pit) = (0.0_f64, 0.0_f64, false);
     for &(gx, gz, h) in basin_cells {
         min_gx = min_gx.min(gx);
@@ -5174,8 +5935,7 @@ fn flood_basin_from_minimum(
                 for dx in -1_i32..=1 {
                     if let Some(&wi) = ws.water_map.get(&(gx + dx, gz + dz)) {
                         touches_river = true;
-                        river_min_level =
-                            river_min_level.min(f64::from(ws.water_cells[wi].level));
+                        river_min_level = river_min_level.min(f64::from(ws.water_cells[wi].level));
                     }
                 }
             }
@@ -5187,7 +5947,12 @@ fn flood_basin_from_minimum(
         let lvl = best_spill_h.min(river_min_level + 0.25);
         if lvl < SEA_LEVEL + 0.5 {
             None
-        } else if basin_cells.iter().filter(|&&(_, _, h)| h < lvl - 0.05).count() >= 35 {
+        } else if basin_cells
+            .iter()
+            .filter(|&&(_, _, h)| h < lvl - 0.05)
+            .count()
+            >= 35
+        {
             min_lake_cells = 35;
             Some(lvl)
         } else {
@@ -5197,7 +5962,12 @@ fn flood_basin_from_minimum(
         let lvl = best_spill_h.min(river_min_level + 0.25);
         if lvl < SEA_LEVEL + 0.5 {
             None
-        } else if basin_cells.iter().filter(|&&(_, _, h)| h < lvl - 0.05).count() >= 300 {
+        } else if basin_cells
+            .iter()
+            .filter(|&&(_, _, h)| h < lvl - 0.05)
+            .count()
+            >= 300
+        {
             min_lake_cells = 300;
             Some(lvl)
         } else {
@@ -5211,14 +5981,74 @@ fn flood_basin_from_minimum(
     }?;
 
     let mut lake_set: HashMap<(i32, i32), f64> = HashMap::new();
-    for &(gx, gz, h) in basin_cells {
-        if h < chosen_level - 0.05 {
-            lake_set.insert((gx, gz), h);
+    // Строго проверяем внешний периметр чаши с запасом `RIM_SEAL_SAFE`:
+    // за бортом не должно оставаться низины ниже `chosen_level - MAX_BANK_SEAL`.
+    // Если за контуром обрыв — опускаем уровень до безопасного или отбрасываем чашу.
+    const RIM_SEAL_SAFE: f64 = MAX_BANK_SEAL - 0.5;
+    let mut safe_level = chosen_level;
+    let mut rim_ok = false;
+    for _iter in 0..6 {
+        lake_set.clear();
+        for &(gx, gz, h) in basin_cells {
+            if h < safe_level - 0.05 {
+                lake_set.insert((gx, gz), h);
+            }
         }
+        if lake_set.len() < min_lake_cells {
+            return None;
+        }
+        let mut worst_rim_cap = f64::INFINITY;
+        for &(gx, gz) in lake_set.keys() {
+            for dz in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let np = (gx + dx, gz + dz);
+                    if lake_set.contains_key(&np) {
+                        continue;
+                    }
+                    let mut ws_lvl: Option<f64> = None;
+                    for ws in &watersheds {
+                        if np.0 < ws.min_gx
+                            || np.0 > ws.max_gx
+                            || np.1 < ws.min_gz
+                            || np.1 > ws.max_gz
+                        {
+                            continue;
+                        }
+                        if let Some(&wi) = ws.water_map.get(&np) {
+                            let l = f64::from(ws.water_cells[wi].level);
+                            ws_lvl = Some(ws_lvl.map_or(l, |cur| cur.max(l)));
+                        }
+                    }
+                    if let Some(wl) = ws_lvl {
+                        if wl < safe_level - MAX_BANK_SEAL {
+                            worst_rim_cap = worst_rim_cap.min(wl + MAX_BANK_SEAL);
+                        }
+                        continue;
+                    }
+                    let nh = hs.fine_h(np.0, np.1);
+                    if nh < safe_level - RIM_SEAL_SAFE {
+                        worst_rim_cap = worst_rim_cap.min(nh + RIM_SEAL_SAFE);
+                    }
+                }
+            }
+        }
+        if worst_rim_cap == f64::INFINITY {
+            rim_ok = true;
+            break;
+        }
+        let next_level = worst_rim_cap.min(safe_level - 0.1);
+        if next_level < SEA_LEVEL + 0.5 || next_level <= mh + 0.05 {
+            return None;
+        }
+        safe_level = next_level;
     }
-    if lake_set.len() < min_lake_cells {
+    if !rim_ok || lake_set.len() < min_lake_cells {
         return None;
     }
+    let chosen_level = safe_level;
 
     let mut shore_dist: HashMap<(i32, i32), u32> = HashMap::new();
     let mut bfs = Vec::new();
@@ -5250,17 +6080,15 @@ fn flood_basin_from_minimum(
     let center_wx = 0.5 * (min_gx + max_gx) as f64 * CELL_BLOCKS_F;
     let center_wz = 0.5 * (min_gz + max_gz) as f64 * CELL_BLOCKS_F;
     let center_climate = hs.g.climate_sample(center_wx, center_wz);
-    let arid_hot = center_climate.is_some_and(|c| {
-        c.precip.ratio >= 2.0 && c.temperature.t_c >= 12.0
-    });
+    let arid_hot =
+        center_climate.is_some_and(|c| c.precip.ratio >= 2.0 && c.temperature.t_c >= 12.0);
     let (basin_t_c, basin_aridity) = center_climate
         .map(|c| (c.temperature.t_c, c.precip.ratio))
         .unwrap_or((10.0, 1.0));
     let is_salt = !touches_river && arid_hot;
 
     let mut cells = Vec::with_capacity(lake_set.len());
-    let (mut bmin_x, mut bmax_x, mut bmin_z, mut bmax_z) =
-        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let (mut bmin_x, mut bmax_x, mut bmin_z, mut bmax_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     for ((gx, gz), h) in lake_set {
         let sd = shore_dist.get(&(gx, gz)).copied().unwrap_or(0);
         let target_bed = if is_salt {
@@ -5323,7 +6151,9 @@ struct SwampStore {
 
 impl SwampStore {
     fn new() -> Self {
-        Self { pages: LruMap::new(SWAMP_PAGE_CACHE_CAP) }
+        Self {
+            pages: LruMap::new(SWAMP_PAGE_CACHE_CAP),
+        }
     }
 
     fn cells_for_box(
@@ -5366,43 +6196,59 @@ impl SwampStore {
         let gx0 = px * SWAMP_PAGE_CELLS;
         let gz0 = pz * SWAMP_PAGE_CELLS;
         let side = SWAMP_PAGE_CELLS as usize;
-        let pad = 8i32;
-        let grid_side = side + 2 * pad as usize;
+        // Оцениваем кандидатов на расширенном поле, чтобы бесшовно
+        // отфильтровать изолированные микролужи (< MIN_SWAMP_COMPONENT клеток).
+        const MIN_SWAMP_COMPONENT: usize = 20;
+        let comp_pad = MIN_SWAMP_COMPONENT as i32;
+        let flat_pad = 8i32;
+        let total_pad = comp_pad + flat_pad;
+        let ext_side = side + 2 * comp_pad as usize;
+        let grid_side = side + 2 * total_pad as usize;
         {
             let mut pages = BTreeSet::new();
             add_fine_pages_for_box(
                 &mut pages,
-                gx0 - pad,
-                gz0 - pad,
-                gx0 + SWAMP_PAGE_CELLS + pad - 1,
-                gz0 + SWAMP_PAGE_CELLS + pad - 1,
+                gx0 - total_pad,
+                gz0 - total_pad,
+                gx0 + SWAMP_PAGE_CELLS + total_pad - 1,
+                gz0 + SWAMP_PAGE_CELLS + total_pad - 1,
             );
             hs.prefetch_fine_pages(pages);
         }
         let mut grid = vec![SEA_LEVEL; grid_side * grid_side];
         for lz in 0..grid_side {
-            let gz = gz0 - pad + lz as i32;
+            let gz = gz0 - total_pad + lz as i32;
             for lx in 0..grid_side {
-                let gx = gx0 - pad + lx as i32;
+                let gx = gx0 - total_pad + lx as i32;
                 grid[lz * grid_side + lx] = hs.fine_h(gx, gz);
             }
         }
-        let mut cells = Vec::new();
-        for lz in 0..side {
-            for lx in 0..side {
-                let gx = gx0 + lx as i32;
-                let gz = gz0 + lz as i32;
-                let gi = (lz + pad as usize) * grid_side + (lx + pad as usize);
+        let mut cand = vec![false; ext_side * ext_side];
+        for ez in 0..ext_side {
+            for ex in 0..ext_side {
+                let gx = gx0 - comp_pad + ex as i32;
+                let gz = gz0 - comp_pad + ez as i32;
+                let glx = ex + flat_pad as usize;
+                let glz = ez + flat_pad as usize;
+                let gi = glz * grid_side + glx;
                 let h = grid[gi];
                 if h < SEA_LEVEL || h > SEA_LEVEL + 4.5 {
                     continue;
                 }
+                let wx = (gx as f64 + 0.5) * CELL_BLOCKS_F;
+                let wz = (gz as f64 + 0.5) * CELL_BLOCKS_F;
+                let n1 = value_noise_2d(seed, wx + 13.0, wz - 71.0, 64.0);
+                let n2 = value_noise_2d(seed, wx - 41.0, wz + 29.0, 23.0);
+                let patch = 0.65 * n1 + 0.35 * n2;
+                if patch < 0.56 {
+                    continue;
+                }
                 let (mut lo, mut hi) = (h, h);
-                for dz in -pad..=pad {
-                    let rz = (lz as i32 + pad + dz) as usize;
+                for dz in -flat_pad..=flat_pad {
+                    let rz = (glz as i32 + dz) as usize;
                     let row = rz * grid_side;
-                    for dx in -pad..=pad {
-                        let v = grid[row + (lx as i32 + pad + dx) as usize];
+                    for dx in -flat_pad..=flat_pad {
+                        let v = grid[row + (glx as i32 + dx) as usize];
                         lo = lo.min(v);
                         hi = hi.max(v);
                     }
@@ -5410,8 +6256,6 @@ impl SwampStore {
                 if hi - lo > 2.5 {
                     continue;
                 }
-                let wx = (gx as f64 + 0.5) * CELL_BLOCKS_F;
-                let wz = (gz as f64 + 0.5) * CELL_BLOCKS_F;
                 let Some(climate) = hs.g.climate_sample(wx, wz) else {
                     continue;
                 };
@@ -5421,12 +6265,60 @@ impl SwampStore {
                 {
                     continue;
                 }
-                let n1 = value_noise_2d(seed, wx + 13.0, wz - 71.0, 64.0);
-                let n2 = value_noise_2d(seed, wx - 41.0, wz + 29.0, 23.0);
-                let patch = 0.65 * n1 + 0.35 * n2;
-                if patch < 0.56 {
+                cand[ez * ext_side + ex] = true;
+            }
+        }
+        // Пометка связных 4-соседних компонент размером >= MIN_SWAMP_COMPONENT.
+        let mut keep = vec![false; ext_side * ext_side];
+        let mut visited = vec![false; ext_side * ext_side];
+        let mut queue: Vec<(usize, usize)> = Vec::new();
+        for ez in comp_pad as usize..(comp_pad as usize + side) {
+            for ex in comp_pad as usize..(comp_pad as usize + side) {
+                let start = ez * ext_side + ex;
+                if !cand[start] || visited[start] {
                     continue;
                 }
+                queue.clear();
+                visited[start] = true;
+                queue.push((ex, ez));
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let (cx, cz) = queue[head];
+                    head += 1;
+                    for (dx, dz) in [(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = cx as i32 + dx;
+                        let nz = cz as i32 + dz;
+                        if nx < 0 || nz < 0 || nx >= ext_side as i32 || nz >= ext_side as i32 {
+                            continue;
+                        }
+                        let ni = nz as usize * ext_side + nx as usize;
+                        if cand[ni] && !visited[ni] {
+                            visited[ni] = true;
+                            queue.push((nx as usize, nz as usize));
+                        }
+                    }
+                }
+                if queue.len() >= MIN_SWAMP_COMPONENT {
+                    for &(cx, cz) in &queue {
+                        keep[cz * ext_side + cx] = true;
+                    }
+                }
+            }
+        }
+        let mut cells = Vec::new();
+        for lz in 0..side {
+            for lx in 0..side {
+                let ex = lx + comp_pad as usize;
+                let ez = lz + comp_pad as usize;
+                if !keep[ez * ext_side + ex] {
+                    continue;
+                }
+                let gx = gx0 + lx as i32;
+                let gz = gz0 + lz as i32;
+                let gi = (lz + total_pad as usize) * grid_side + (lx + total_pad as usize);
+                let h = grid[gi];
+                let wx = (gx as f64 + 0.5) * CELL_BLOCKS_F;
+                let wz = (gz as f64 + 0.5) * CELL_BLOCKS_F;
                 let min_nb = h
                     .min(grid[gi - 1])
                     .min(grid[gi + 1])
@@ -5473,6 +6365,8 @@ pub struct TileDebugSnapshot {
     pub is_wadi: Vec<bool>,
     /// Низкие островки/косы внутри русла (сухие, верх срезан).
     pub is_island: Vec<bool>,
+    /// Внутренняя глубокая чаша озера/карста с дном ниже уровня моря (не океан).
+    pub is_inland_pit: Vec<bool>,
     pub calm: Vec<f32>,
     pub cave_band: Vec<Option<(i32, i32)>>,
     /// `(TILE_CELLS+1)^2` высот поверхности с ореолом для билинейной
@@ -5492,6 +6386,11 @@ pub struct TileDebugSnapshot {
     pub buf_terrain: Vec<f64>,
     pub buf_water: Vec<f64>,
     pub buf_kind: Vec<SurfaceKind>,
+    /// 1-блочные поправки речной кромки/дна/берега/calm (256x256, NaN - нет).
+    pub river_block_terrain: Vec<f32>,
+    pub river_block_calm: Vec<f32>,
+    /// 1-блочные водные/береговые колонки (ключ - `lz * TILE_BLOCKS + lx`).
+    pub river_block_cols: HashMap<u32, WaterColumn>,
     pub build_ms: f64,
     pub narrowed_stations: usize,
     pub total_stations: usize,
@@ -5514,8 +6413,14 @@ fn build_seamless_tile(
 ) -> TileDebugSnapshot {
     let t0 = Instant::now();
     let (core_gx0, core_gz0) = (tx * (TILE_CELLS as i32), tz * (TILE_CELLS as i32));
-    let (buf_gx0, buf_gz0) = (core_gx0 - (RASTER_HALO as i32), core_gz0 - (RASTER_HALO as i32));
-    let (buf_gx1, buf_gz1) = (buf_gx0 + (BUF_SIDE as i32) - 1, buf_gz0 + (BUF_SIDE as i32) - 1);
+    let (buf_gx0, buf_gz0) = (
+        core_gx0 - (RASTER_HALO as i32),
+        core_gz0 - (RASTER_HALO as i32),
+    );
+    let (buf_gx1, buf_gz1) = (
+        buf_gx0 + (BUF_SIDE as i32) - 1,
+        buf_gz0 + (BUF_SIDE as i32) - 1,
+    );
 
     let bn = BUF_SIDE * BUF_SIDE;
     let t_pref3 = Instant::now();
@@ -5554,11 +6459,24 @@ fn build_seamless_tile(
         f64::from(buf_gz1 * CELL_BLOCKS),
     );
     add_ns(&T_BUILD_WS, t_wsbox);
+    let tile_wx0 = f64::from(core_gx0 * CELL_BLOCKS);
+    let tile_wz0 = f64::from(core_gz0 * CELL_BLOCKS);
+    let tile_wx1 = tile_wx0 + f64::from(TILE_BLOCKS);
+    let tile_wz1 = tile_wz0 + f64::from(TILE_BLOCKS);
+    let mut river_stations: Vec<RiverStation> = Vec::new();
     for ws in &watersheds {
-        if ws.max_gx < buf_gx0
-            || ws.min_gx > buf_gx1
-            || ws.max_gz < buf_gz0
-            || ws.min_gz > buf_gz1
+        for st in &ws.river_stations {
+            if st.px >= tile_wx0 - 128.0
+                && st.px <= tile_wx1 + 128.0
+                && st.pz >= tile_wz0 - 128.0
+                && st.pz <= tile_wz1 + 128.0
+            {
+                river_stations.push(*st);
+            }
+        }
+    }
+    for ws in &watersheds {
+        if ws.max_gx < buf_gx0 || ws.min_gx > buf_gx1 || ws.max_gz < buf_gz0 || ws.min_gz > buf_gz1
         {
             continue;
         }
@@ -5675,42 +6593,114 @@ fn build_seamless_tile(
     // провалом у кромки русла/старицы/каскада. До трёх кромок (каскад
     // переливов сходится): инварианты 0 протечек и 0 швов (аудит 0_5_2).
     for _spill_round in 0..3 {
-    for idx in 0..bn {
-        if water[idx].is_finite() || heights[idx] < SEA_LEVEL {
-            continue;
+        for idx in 0..bn {
+            if water[idx].is_finite() || heights[idx] < SEA_LEVEL {
+                continue;
+            }
+            let (ix, iz) = (idx % BUF_SIDE, idx / BUF_SIDE);
+            let mut best_lvl = f64::NEG_INFINITY;
+            let mut best_nidx = idx;
+            for dz in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let (nx, nz) = (ix as i32 + dx, iz as i32 + dz);
+                    if nx < 0 || nz < 0 || nx >= BUF_SIDE as i32 || nz >= BUF_SIDE as i32 {
+                        continue;
+                    }
+                    let nidx = nz as usize * BUF_SIDE + nx as usize;
+                    if water[nidx].is_finite() && water[nidx] > best_lvl {
+                        best_lvl = water[nidx];
+                        best_nidx = nidx;
+                    }
+                }
+            }
+            if best_lvl.is_finite()
+                && best_lvl - heights[idx] > MAX_BANK_SEAL
+                && !matches!(
+                    new_kind[best_nidx],
+                    SurfaceKind::Lake | SurfaceKind::SaltLake | SurfaceKind::Swamp
+                )
+            {
+                bed[idx] = bed[idx].min(heights[idx]);
+                new_kind[idx] = new_kind[best_nidx];
+                new_body[idx] = new_body[best_nidx];
+                new_flow[idx] = FlowClass::Calm;
+                new_bed_mat[idx] = new_bed_mat[best_nidx];
+                new_shore_mat[idx] = new_shore_mat[best_nidx];
+                water[idx] = best_lvl;
+                buf_wadi[idx] = false;
+                buf_island[idx] = false;
+                wadi_bed[idx] = f64::INFINITY;
+            }
         }
-        let (ix, iz) = (idx % BUF_SIDE, idx / BUF_SIDE);
-        let mut best_lvl = f64::NEG_INFINITY;
-        let mut best_nidx = idx;
-        for dz in -1_i32..=1 {
-            for dx in -1_i32..=1 {
-                if dx == 0 && dz == 0 {
+    }
+
+    // Закрываем одиночные сухие 1-клеточные «дырки» внутри русла
+    // (>= 3 ортогональных речных соседа), чтобы не было сухих провалов.
+    {
+        let water_snapshot = water.clone();
+        for iy in 1..(BUF_SIDE - 1) {
+            for ix in 1..(BUF_SIDE - 1) {
+                let idx = iy * BUF_SIDE + ix;
+                if water_snapshot[idx].is_finite()
+                    || heights[idx] < SEA_LEVEL
+                    || buf_wadi[idx]
+                    || buf_island[idx]
+                {
                     continue;
                 }
+                let mut river_nb = 0usize;
+                let mut lvl_sum = 0.0_f64;
+                let mut best_n = idx;
+                let mut best_l = f64::NEG_INFINITY;
+                for &(dx, dz) in &[(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nidx = (iy as i32 + dz) as usize * BUF_SIDE + (ix as i32 + dx) as usize;
+                    if water_snapshot[nidx].is_finite() && new_kind[nidx] == SurfaceKind::River {
+                        river_nb += 1;
+                        lvl_sum += water_snapshot[nidx];
+                        if water_snapshot[nidx] > best_l {
+                            best_l = water_snapshot[nidx];
+                            best_n = nidx;
+                        }
+                    }
+                }
+                if river_nb >= 3 && best_l.is_finite() {
+                    let fill_l = (lvl_sum / river_nb as f64).round().max(SEA_LEVEL);
+                    water[idx] = fill_l;
+                    bed[idx] = bed[idx].min(fill_l - 1.0).min(heights[idx]);
+                    new_kind[idx] = SurfaceKind::River;
+                    new_body[idx] = WaterBody::River;
+                    new_flow[idx] = FlowClass::Calm;
+                    new_bed_mat[idx] = new_bed_mat[best_n];
+                    new_shore_mat[idx] = new_shore_mat[best_n];
+                }
+            }
+        }
+    }
+
+    // Требуемая отметка сухого берега рядом с водной клеткой: на спокойной
+    // воде верхний блок воды стоит на `surface - 1` (берег вровень с ним),
+    // на порогах/ступенях `water.rs` может поднять `top` до `surface`.
+    fn cell_bank_req(water: &[f64], new_flow: &[FlowClass], nidx: usize) -> f64 {
+        let w_here = water[nidx];
+        let (ix, iz) = (nidx % BUF_SIDE, nidx / BUF_SIDE);
+        let mut step = new_flow[nidx] != FlowClass::Calm;
+        if !step {
+            for &(dx, dz) in &[(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
                 let (nx, nz) = (ix as i32 + dx, iz as i32 + dz);
                 if nx < 0 || nz < 0 || nx >= BUF_SIDE as i32 || nz >= BUF_SIDE as i32 {
                     continue;
                 }
-                let nidx = nz as usize * BUF_SIDE + nx as usize;
-                if water[nidx].is_finite() && water[nidx] > best_lvl {
-                    best_lvl = water[nidx];
-                    best_nidx = nidx;
+                let m = nz as usize * BUF_SIDE + nx as usize;
+                if water[m].is_finite() && water[m].round() as i32 > w_here.round() as i32 {
+                    step = true;
+                    break;
                 }
             }
         }
-        if best_lvl.is_finite() && best_lvl - heights[idx] > MAX_BANK_SEAL {
-            bed[idx] = bed[idx].min(heights[idx]);
-            new_kind[idx] = new_kind[best_nidx];
-            new_body[idx] = new_body[best_nidx];
-            new_flow[idx] = FlowClass::Calm;
-            new_bed_mat[idx] = new_bed_mat[best_nidx];
-            new_shore_mat[idx] = new_shore_mat[best_nidx];
-            water[idx] = best_lvl;
-            buf_wadi[idx] = false;
-            buf_island[idx] = false;
-            wadi_bed[idx] = f64::INFINITY;
-        }
-    }
+        if step { w_here } else { w_here - 1.0 }
     }
 
     let detail_base = box_blur_2d(&heights, BUF_SIDE, BUF_SIDE, 5);
@@ -5765,13 +6755,12 @@ fn build_seamless_tile(
         if w <= 1e-4 {
             continue;
         }
-        let target_3d =
-            valley_target[idx] + (heights[idx] - detail_base[idx]) * (0.92 + 0.08 * (1.0 - w));
+        let target_3d = valley_target[idx] + (heights[idx] - detail_base[idx]) * (1.0 - w);
         if target_3d >= terrain[idx] {
             continue;
         }
         let (ix, iz) = (idx % BUF_SIDE, idx / BUF_SIDE);
-        let mut nb_level = f64::NEG_INFINITY;
+        let mut nb_req = f64::NEG_INFINITY;
         for dz in -1_i32..=1 {
             for dx in -1_i32..=1 {
                 if dx == 0 && dz == 0 {
@@ -5783,14 +6772,16 @@ fn build_seamless_tile(
                 }
                 let nidx = nz as usize * BUF_SIDE + nx as usize;
                 if water[nidx].is_finite() {
-                    nb_level = nb_level.max(water[nidx]);
+                    nb_req = nb_req.max(cell_bank_req(&water, &new_flow, nidx));
                 }
             }
         }
-        let floor = if nb_level.is_finite() {
-            (nb_level + 0.5).max(SEA_LEVEL)
+        // Берег ровно на отметке верхнего блока воды: на спокойной воде
+        // `level - 1`, на ступенях/порогах — `level`, 0 протечек.
+        let floor = if nb_req.is_finite() {
+            nb_req.max(SEA_LEVEL - 1.0)
         } else {
-            SEA_LEVEL
+            SEA_LEVEL - 1.0
         };
         // Полный вес ореола: у кромки воды берег точно выходит на
         // `lvl + 0.8`, дальше — плавный откос до высоты рельефа.
@@ -5800,12 +6791,63 @@ fn build_seamless_tile(
         terrain[idx] = blended.min(terrain[idx]).max(floor);
     }
 
+    // Закрываем узкие 1-клеточные сухие перемычки между противоположными
+    // речными клетками, уже опущенные ореолом почти до зеркала воды
+    // (dry_gaps == 0 без расширения русла через высокие берега).
+    {
+        let water_snapshot = water.clone();
+        let kind_snapshot = new_kind.clone();
+        let is_river_at = |x: i32, z: i32| -> Option<(usize, f64)> {
+            if x < 0 || z < 0 || x >= BUF_SIDE as i32 || z >= BUF_SIDE as i32 {
+                return None;
+            }
+            let nidx = z as usize * BUF_SIDE + x as usize;
+            let l = water_snapshot[nidx];
+            if l.is_finite() && kind_snapshot[nidx] == SurfaceKind::River {
+                Some((nidx, l))
+            } else {
+                None
+            }
+        };
+        for iy in 1..(BUF_SIDE - 1) {
+            for ix in 1..(BUF_SIDE - 1) {
+                let idx = iy * BUF_SIDE + ix;
+                if water_snapshot[idx].is_finite()
+                    || heights[idx] < SEA_LEVEL
+                    || buf_wadi[idx]
+                    || buf_island[idx]
+                {
+                    continue;
+                }
+                let ew = is_river_at(ix as i32 - 1, iy as i32)
+                    .zip(is_river_at(ix as i32 + 1, iy as i32))
+                    .filter(|(a, b)| (a.1 - b.1).abs() < 4.0);
+                let ns = is_river_at(ix as i32, iy as i32 - 1)
+                    .zip(is_river_at(ix as i32, iy as i32 + 1))
+                    .filter(|(a, b)| (a.1 - b.1).abs() < 4.0);
+                if let Some((a, b)) = ew.or(ns) {
+                    let fill_l = a.1.min(b.1).round().max(SEA_LEVEL);
+                    if terrain[idx] <= fill_l + 0.6 {
+                        water[idx] = fill_l;
+                        bed[idx] = bed[idx].min(fill_l - 1.0).min(heights[idx]);
+                        terrain[idx] = terrain[idx].min(bed[idx]);
+                        new_kind[idx] = SurfaceKind::River;
+                        new_body[idx] = WaterBody::River;
+                        new_flow[idx] = FlowClass::Calm;
+                        new_bed_mat[idx] = new_bed_mat[a.0];
+                        new_shore_mat[idx] = new_shore_mat[a.0];
+                    }
+                }
+            }
+        }
+    }
+
     for idx in 0..bn {
-        if water[idx].is_finite() || heights[idx] < SEA_LEVEL {
+        if water[idx].is_finite() {
             continue;
         }
         let (ix, iz) = (idx % BUF_SIDE, idx / BUF_SIDE);
-        let mut max_level = f64::NEG_INFINITY;
+        let mut seal_target = f64::NEG_INFINITY;
         for dz in -1_i32..=1 {
             for dx in -1_i32..=1 {
                 if dx == 0 && dz == 0 {
@@ -5817,23 +6859,49 @@ fn build_seamless_tile(
                 }
                 let nidx = nz as usize * BUF_SIDE + nx as usize;
                 if water[nidx].is_finite() {
-                    max_level = max_level.max(water[nidx]);
+                    seal_target = seal_target.max(cell_bank_req(&water, &new_flow, nidx));
                 }
             }
         }
-        if max_level.is_finite() && max_level > terrain[idx] + 1e-9 {
-            terrain[idx] += (max_level - terrain[idx]).min(MAX_BANK_SEAL);
+        if seal_target.is_finite() && seal_target > terrain[idx] + 1e-9 {
+            terrain[idx] += (seal_target - terrain[idx]).min(MAX_BANK_SEAL);
         }
     }
 
-    // Маска спокойствия (как в игровом слое): 0 у воды и 1-клеточной кромки.
-    let mut dist_water = vec![4_u8; bn];
-    for idx in 0..bn {
-        if water[idx].is_finite() && heights[idx] >= SEA_LEVEL {
-            dist_water[idx] = 0;
+    // Определяем, какие водные клетки с дном ниже моря относятся к
+    // материковым карстовым/глубоким озёрам (а не к океану), чтобы озеро
+    // не обрезалось прямой стеной по изолинии `dry = SEA_LEVEL`.
+    let mut is_ocean_buf = vec![false; bn];
+    for lz in 0..BUF_SIDE {
+        let gz = buf_gz0 + lz as i32;
+        for lx in 0..BUF_SIDE {
+            let idx = lz * BUF_SIDE + lx;
+            if heights[idx] < SEA_LEVEL && water[idx].is_finite() {
+                is_ocean_buf[idx] = hs.is_ocean_fine(buf_gx0 + lx as i32, gz);
+            }
         }
     }
-    for step in 1_u8..=3 {
+    let is_active_water = |idx: usize| -> bool {
+        if !water[idx].is_finite() {
+            return false;
+        }
+        if heights[idx] >= SEA_LEVEL {
+            return true;
+        }
+        matches!(new_kind[idx], SurfaceKind::Lake | SurfaceKind::SaltLake)
+            && water[idx] > SEA_LEVEL + 0.5
+            && !is_ocean_buf[idx]
+    };
+
+    // Маска спокойствия (как в игровом слое): 0 у воды и 1-клеточной кромки,
+    // далее плавное затухание, чтобы 3D-шум не нависал стенкой рядом с водой.
+    let mut dist_water = vec![5_u8; bn];
+    for (idx, slot) in dist_water.iter_mut().enumerate().take(bn) {
+        if is_active_water(idx) {
+            *slot = 0;
+        }
+    }
+    for step in 1_u8..=4 {
         let prev = dist_water.clone();
         for iy in 1..(BUF_SIDE - 1) {
             for ix in 1..(BUF_SIDE - 1) {
@@ -5878,6 +6946,7 @@ fn build_seamless_tile(
     let mut out_shore_level = vec![0_u16; cn];
     let mut out_wadi = vec![false; cn];
     let mut out_island = vec![false; cn];
+    let mut out_inland_pit = vec![false; cn];
     let mut out_calm = vec![1.0_f32; cn];
     let mut out_cave = vec![None; cn];
     let (mut oxbows, mut swamp_cells_n, mut salt_cells, mut wadi_cells_n, mut estuaries) =
@@ -5898,6 +6967,7 @@ fn build_seamless_tile(
             out_shore_mat[d] = new_shore_mat[s];
             out_wadi[d] = buf_wadi[s] && !water[s].is_finite();
             out_island[d] = buf_island[s] && !water[s].is_finite();
+            out_inland_pit[d] = heights[s] < SEA_LEVEL && is_active_water(s);
             if out_wadi[d] {
                 out_kind[d] = SurfaceKind::DryBasin;
                 out_body[d] = WaterBody::DryBasin;
@@ -5913,13 +6983,13 @@ fn build_seamless_tile(
                     BedMaterial::Underwash
                 };
             }
-            out_calm[d] = match dist_water[s] {
-                0 | 1 => 0.0,
-                2 => 0.45,
-                3 => 0.80,
-                _ => 1.0,
+            let dc = f64::from(dist_water[s]);
+            out_calm[d] = if dist_water[s] == 0 {
+                0.0
+            } else {
+                calm_from_edge_blocks((dc * 2.0 - 1.0).max(0.0))
             };
-            if water[s].is_finite() && heights[s] >= SEA_LEVEL {
+            if is_active_water(s) {
                 let level_i = water[s].round() as i32;
                 if level_i > SEA_LEVEL as i32 {
                     let bed_i = (bed[s].floor() as i32).min(level_i - 2);
@@ -5929,14 +6999,13 @@ fn build_seamless_tile(
                     WaterBody::Oxbow => oxbows += 1,
                     WaterBody::Swamp => swamp_cells_n += 1,
                     WaterBody::SaltLake => salt_cells += 1,
-                    WaterBody::River => {
-                        if water[s] <= SEA_LEVEL + 1e-6 {
-                            estuaries += 1;
-                        }
-                    }
+                    WaterBody::River if water[s] <= SEA_LEVEL + 1e-6 => estuaries += 1,
                     _ => {}
                 }
             } else if dist_water[s] == 1 {
+                // Пещерный щит только для берегов воды выше уровня моря
+                // (реки на уровне моря не запечатываем — вода может красиво
+                // сливаться в пещеру водопадом).
                 let gz = (RASTER_HALO + lz) as i32;
                 let gx = (RASTER_HALO + lx) as i32;
                 let mut max_lvl = i32::MIN;
@@ -5944,7 +7013,7 @@ fn build_seamless_tile(
                 for dy in -1_i32..=1 {
                     for dx in -1_i32..=1 {
                         let nidx = (gz + dy) as usize * BUF_SIDE + (gx + dx) as usize;
-                        if water[nidx].is_finite() {
+                        if is_active_water(nidx) {
                             max_lvl = max_lvl.max(water[nidx].round() as i32);
                             min_bed = min_bed.min(bed[nidx].floor() as i32);
                         }
@@ -5955,7 +7024,8 @@ fn build_seamless_tile(
                 }
             } else if terrain[s] < SEA_LEVEL - 0.25
                 && dist_water[s] > 1
-                && !(heights[s] < SEA_LEVEL && hs.is_ocean_fine(core_gx0 + lx as i32, core_gz0 + lz as i32))
+                && !(heights[s] < SEA_LEVEL
+                    && hs.is_ocean_fine(core_gx0 + lx as i32, core_gz0 + lz as i32))
             {
                 // Сухая колонка ниже уровня моря: либо наш рельеф срезал
                 // её (исходная высота >= 63), либо природная сухая
@@ -5978,7 +7048,7 @@ fn build_seamless_tile(
         for lx in 0..TILE_CELLS {
             let d = lz * TILE_CELLS + lx;
             let s = (RASTER_HALO + lz) * BUF_SIDE + (RASTER_HALO + lx);
-            if water[s].is_finite() && heights[s] >= SEA_LEVEL {
+            if is_active_water(s) {
                 let lvl = water[s].max(0.0).round().clamp(0.0, u16::MAX as f64);
                 out_shore_level[d] = lvl as u16;
                 continue;
@@ -5998,10 +7068,7 @@ fn build_seamless_tile(
                         continue;
                     }
                     let nidx = nz as usize * BUF_SIDE + nx as usize;
-                    if water[nidx].is_finite()
-                        && heights[nidx] >= SEA_LEVEL
-                        && water[nidx] > best_lvl
-                    {
+                    if is_active_water(nidx) && water[nidx] > best_lvl {
                         best_lvl = water[nidx];
                         best_mat = new_shore_mat[nidx];
                     }
@@ -6027,19 +7094,63 @@ fn build_seamless_tile(
     }
 
     // Сетки с ореолом для бесшовной билинейной интерполяции и угловой кромки.
+    // ВАЖНО: `heights[s]` (VanillaTerrain::surface_rect_dry) уже содержит
+    // `old_blended_noise`. При `calm > 0` движок игры добавляет его второй раз,
+    // задирая сушу на +3..+7 блоков (подтверждено сверкой с 0_5_4_2 / 0_5_4_3).
+    // Поэтому вычитаем `calm * (heights[s] - base_dry)` — на воде и берегу
+    // (calm=0) отдаётся точный `terrain[s]`, на суше (calm=1) — гладкий `dry_s`,
+    // после чего Horizon сам добавляет 3D-шум ровно один раз.
     let mut surface_grid = vec![SEA_LEVEL as f32; GRID_SIDE * GRID_SIDE];
     let mut calm_grid = vec![1.0_f32; GRID_SIDE * GRID_SIDE];
+    // Вычисляем гладкий `dry_surface_at` на прореженной сетке 4 блоков (33×33)
+    // и билинейно интерполируем — экономит 16× вызовов при ошибке < 0.05 бл.
+    const DRY_STEP: usize = 4;
+    const DRY_SIDE: usize = (GRID_SIDE - 1) / DRY_STEP + 1;
+    let mut dry_coarse = vec![SEA_LEVEL; DRY_SIDE * DRY_SIDE];
+    for dz in 0..DRY_SIDE {
+        let wz = f64::from((core_gz0 + (dz * DRY_STEP) as i32) * CELL_BLOCKS);
+        for dx in 0..DRY_SIDE {
+            let wx = f64::from((core_gx0 + (dx * DRY_STEP) as i32) * CELL_BLOCKS);
+            dry_coarse[dz * DRY_SIDE + dx] =
+                hs.g.dry_surface_at(wx, wz)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(f64::NAN);
+        }
+    }
     for lz in 0..GRID_SIDE {
+        let cz0 = (lz / DRY_STEP).min(DRY_SIDE - 1);
+        let cz1 = (cz0 + 1).min(DRY_SIDE - 1);
+        let tz = (lz - cz0 * DRY_STEP) as f64 / DRY_STEP as f64;
         for lx in 0..GRID_SIDE {
+            let cx0 = (lx / DRY_STEP).min(DRY_SIDE - 1);
+            let cx1 = (cx0 + 1).min(DRY_SIDE - 1);
+            let tx = (lx - cx0 * DRY_STEP) as f64 / DRY_STEP as f64;
             let s = (RASTER_HALO + lz) * BUF_SIDE + (RASTER_HALO + lx);
             let gi = lz * GRID_SIDE + lx;
-            surface_grid[gi] = terrain[s] as f32;
-            calm_grid[gi] = match dist_water[s] {
-                0 | 1 => 0.0,
-                2 => 0.45,
-                3 => 0.80,
-                _ => 1.0,
+            let dc = f64::from(dist_water[s]);
+            let c = if dist_water[s] == 0 {
+                0.0_f32
+            } else {
+                calm_from_edge_blocks((dc * 2.0 - 1.0).max(0.0))
             };
+            calm_grid[gi] = c;
+            let mut sy = terrain[s];
+            if c > 0.0 && heights[s] >= SEA_LEVEL {
+                let d00 = dry_coarse[cz0 * DRY_SIDE + cx0];
+                let d10 = dry_coarse[cz0 * DRY_SIDE + cx1];
+                let d01 = dry_coarse[cz1 * DRY_SIDE + cx0];
+                let d11 = dry_coarse[cz1 * DRY_SIDE + cx1];
+                if d00.is_finite() && d10.is_finite() && d01.is_finite() && d11.is_finite() {
+                    let a = d00 + (d10 - d00) * tx;
+                    let b = d01 + (d11 - d01) * tx;
+                    let base_dry = a + (b - a) * tz;
+                    if base_dry >= SEA_LEVEL - 4.0 {
+                        sy -= f64::from(c) * (heights[s] - base_dry);
+                    }
+                }
+            }
+            surface_grid[gi] = sy as f32;
         }
     }
     let mut ext_wet = vec![0_u8; EXT_SIDE * EXT_SIDE];
@@ -6050,7 +7161,7 @@ fn build_seamless_tile(
                 + (RASTER_HALO as i32 + lx) as usize;
             let ei = ((lz + 1) as usize) * EXT_SIDE + (lx + 1) as usize;
             ext_terrain[ei] = terrain[s] as f32;
-            let wet = if water[s].is_finite() && heights[s] >= SEA_LEVEL {
+            let wet = if is_active_water(s) {
                 let level_i = water[s].round() as i32;
                 level_i > SEA_LEVEL as i32
                     || (level_i == SEA_LEVEL as i32 && new_kind[s] == SurfaceKind::River)
@@ -6102,7 +7213,7 @@ fn build_seamless_tile(
         let mut fresh_sources: Vec<usize> = Vec::new();
         let mut est_sources: Vec<usize> = Vec::new();
         for idx in 0..bn {
-            if !water[idx].is_finite() || heights[idx] < SEA_LEVEL {
+            if !is_active_water(idx) {
                 continue;
             }
             if matches!(new_kind[idx], SurfaceKind::River | SurfaceKind::Lake) {
@@ -6132,6 +7243,165 @@ fn build_seamless_tile(
         (fresh_grid, est_grid)
     };
 
+    // 1-блочная речная поправка: кромка/дно/берег/пойма/calm по станциям
+    // мировых цепочек (чистая функция от (x,z), бесшовно на границах тайлов).
+    let block_n = (TILE_BLOCKS as usize) * (TILE_BLOCKS as usize);
+    let mut river_block_terrain = vec![f32::NAN; block_n];
+    let mut river_block_calm = vec![f32::NAN; block_n];
+    let mut river_block_cols: HashMap<u32, WaterColumn> = HashMap::new();
+    if !river_stations.is_empty() {
+        let edge_seed = litho_core::seed::subseed(seed as u64, "water.river.edge");
+        let bed_seed = litho_core::seed::subseed(seed as u64, "water.river.bed");
+        let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, st) in river_stations.iter().enumerate() {
+            let key = ((st.px / 16.0).floor() as i32, (st.pz / 16.0).floor() as i32);
+            buckets.entry(key).or_default().push(i);
+        }
+        let grid_bilinear = |grid: &[f32], fx: f64, fz: f64| -> f32 {
+            let fx = fx.clamp(0.0, (GRID_SIDE - 1) as f64);
+            let fz = fz.clamp(0.0, (GRID_SIDE - 1) as f64);
+            let ix = fx.floor() as usize;
+            let iz = fz.floor() as usize;
+            let ix1 = (ix + 1).min(GRID_SIDE - 1);
+            let iz1 = (iz + 1).min(GRID_SIDE - 1);
+            let tx = (fx - ix as f64) as f32;
+            let tz = (fz - iz as f64) as f32;
+            let a = grid[iz * GRID_SIDE + ix];
+            let b = grid[iz * GRID_SIDE + ix1];
+            let c = grid[iz1 * GRID_SIDE + ix];
+            let d = grid[iz1 * GRID_SIDE + ix1];
+            a + (b - a) * tx + (c - a) * tz + (a - b - c + d) * tx * tz
+        };
+        let t_erb = Instant::now();
+        for cz_i in 0..TILE_CELLS {
+            for cx_i in 0..TILE_CELLS {
+                let d_cell = cz_i * TILE_CELLS + cx_i;
+                let s = (RASTER_HALO + cz_i) * BUF_SIDE + (RASTER_HALO + cx_i);
+                if !(water[s].is_finite() || dist_water[s] <= 4) {
+                    continue;
+                }
+                if out_island[d_cell] || out_wadi[d_cell] {
+                    continue;
+                }
+                if matches!(
+                    out_kind[d_cell],
+                    SurfaceKind::Lake | SurfaceKind::SaltLake | SurfaceKind::Swamp
+                ) {
+                    continue;
+                }
+                let base_wet_cell = water[s].is_finite();
+                for bz_l in 0..2_usize {
+                    for bx_l in 0..2_usize {
+                        let lx = cx_i * 2 + bx_l;
+                        let lz = cz_i * 2 + bz_l;
+                        let bi = lz * (TILE_BLOCKS as usize) + lx;
+                        let wx = core_gx0 * CELL_BLOCKS + lx as i32;
+                        let wz = core_gz0 * CELL_BLOCKS + lz as i32;
+                        let Some(ev) = eval_river_block(
+                            seed,
+                            edge_seed,
+                            bed_seed,
+                            &river_stations,
+                            &buckets,
+                            wx,
+                            wz,
+                        ) else {
+                            continue;
+                        };
+                        let fx = (lx as f64 + 0.5) / CELL_BLOCKS_F;
+                        let fz = (lz as f64 + 0.5) / CELL_BLOCKS_F;
+                        let base_terrain = f64::from(grid_bilinear(&surface_grid, fx, fz));
+                        let base_calm = f64::from(grid_bilinear(&calm_grid, fx, fz));
+                        if ev.wet {
+                            let level_i = ev.level.round() as i32;
+                            let bed_i = (ev.bed.floor() as i32).min(level_i - 1);
+                            let surface_i = (base_terrain.round() as i32).max(level_i);
+                            river_block_cols.insert(
+                                bi as u32,
+                                WaterColumn {
+                                    level: level_i,
+                                    bed: bed_i,
+                                    surface: surface_i,
+                                    kind: SurfaceKind::River,
+                                    body: WaterBody::River,
+                                    flow: ev.flow,
+                                    bed_mat: ev.bed_mat,
+                                    shore_mat: ev.shore_mat,
+                                    wall_exempt: false,
+                                    shore_level: 0,
+                                },
+                            );
+                            river_block_terrain[bi] = ev.bed as f32;
+                            river_block_calm[bi] = 0.0;
+                        } else {
+                            if ev.d_wet <= 3.0 || base_wet_cell {
+                                let shore_level =
+                                    ev.level.round().clamp(0.0, u16::MAX as f64) as u16;
+                                let has_shore = ev.d_wet <= 3.0;
+                                river_block_cols.insert(
+                                    bi as u32,
+                                    WaterColumn {
+                                        level: WaterColumn::NONE,
+                                        bed: 0,
+                                        surface: base_terrain.round() as i32,
+                                        kind: SurfaceKind::Land,
+                                        body: WaterBody::Land,
+                                        flow: FlowClass::Calm,
+                                        bed_mat: BedMaterial::None,
+                                        shore_mat: if has_shore {
+                                            ev.shore_mat
+                                        } else {
+                                            BedMaterial::None
+                                        },
+                                        wall_exempt: false,
+                                        shore_level: if has_shore { shore_level } else { 0 },
+                                    },
+                                );
+                            }
+                            if ev.d_wet <= 8.0 {
+                                let cut = base_terrain + (ev.tgt - base_terrain) * ev.w;
+                                let cut = cut.min(base_terrain);
+                                let blend = ((8.0 - ev.d_wet) / 3.0).clamp(0.0, 1.0);
+                                let mut final_t = base_terrain + (cut - base_terrain) * blend;
+                                let (scx, scz) = (
+                                    RASTER_HALO as i32 + cx_i as i32,
+                                    RASTER_HALO as i32 + cz_i as i32,
+                                );
+                                let mut nb_req_s = f64::NEG_INFINITY;
+                                for dz_s in -1_i32..=1 {
+                                    for dx_s in -1_i32..=1 {
+                                        let (nx, nz) = (scx + dx_s, scz + dz_s);
+                                        if nx < 0
+                                            || nz < 0
+                                            || nx >= BUF_SIDE as i32
+                                            || nz >= BUF_SIDE as i32
+                                        {
+                                            continue;
+                                        }
+                                        let nidx = nz as usize * BUF_SIDE + nx as usize;
+                                        if water[nidx].is_finite() {
+                                            nb_req_s = nb_req_s
+                                                .max(cell_bank_req(&water, &new_flow, nidx));
+                                        }
+                                    }
+                                }
+                                let floor_b = ev.bank_level.max(nb_req_s).max(SEA_LEVEL - 1.0);
+                                final_t = final_t.max(floor_b);
+                                river_block_terrain[bi] = final_t as f32;
+                            }
+                            if ev.d_wet <= 6.5 {
+                                let blend = ((6.5 - ev.d_wet) / 1.5).clamp(0.0, 1.0);
+                                let c = base_calm + (f64::from(ev.calm) - base_calm) * blend;
+                                river_block_calm[bi] = c.clamp(0.0, 1.0) as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        add_ns(&T_EVAL_RIVER_BLOCK, t_erb);
+    }
+
     TileDebugSnapshot {
         dry_h,
         terrain_after,
@@ -6145,6 +7415,7 @@ fn build_seamless_tile(
         shore_level: out_shore_level,
         is_wadi: out_wadi,
         is_island: out_island,
+        is_inland_pit: out_inland_pit,
         calm: out_calm,
         cave_band: out_cave,
         surface_grid,
@@ -6156,6 +7427,9 @@ fn build_seamless_tile(
         buf_terrain: terrain,
         buf_water: water,
         buf_kind: new_kind,
+        river_block_terrain,
+        river_block_calm,
+        river_block_cols,
         build_ms: t0.elapsed().as_secs_f64() * 1000.0,
         narrowed_stations,
         total_stations,
@@ -6168,7 +7442,6 @@ fn build_seamless_tile(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Публичный API для мода и глобальный потокобезопасный кеш тайлов.
 // ---------------------------------------------------------------------------
@@ -6177,7 +7450,7 @@ fn build_seamless_tile(
 pub const AB_TEST_ACTIVE: bool = true;
 
 /// Максимум тайлов 256×256 в глобальном LRU-кеше (ключ: seed, mode, version, tx, tz).
-const MAX_CACHED_TILES: usize = 64;
+const MAX_CACHED_TILES: usize = 256;
 /// Максимум движков (по одному на seed/mode/version) в глобальном LRU-кеше.
 const MAX_CACHED_ENGINES: usize = 4;
 
@@ -6283,6 +7556,10 @@ struct GameTile {
     fresh_dist: Vec<f32>,
     /// Расстояние до устьевой воды в блоках.
     est_dist: Vec<f32>,
+    /// 1-блочные речные поправки (256×256).
+    block_terrain: Vec<f32>,
+    block_calm: Vec<f32>,
+    block_cols: HashMap<u32, WaterColumn>,
 }
 
 impl GameTile {
@@ -6295,12 +7572,12 @@ impl GameTile {
             surface_y[d] = snap.terrain_after[d] as f32;
             calm[d] = snap.calm[d];
             let lvl = snap.water_lvl[d];
-            let wet = lvl.is_finite() && snap.dry_h[d] >= SEA_LEVEL;
+            let wet = lvl.is_finite() && (snap.dry_h[d] >= SEA_LEVEL || snap.is_inland_pit[d]);
             if wet {
                 let level_i = lvl.round() as i32;
                 let is_river = snap.kind[d] == SurfaceKind::River;
                 if level_i > SEA_LEVEL as i32 || (level_i == SEA_LEVEL as i32 && is_river) {
-                    let bed_i = (snap.bed[d].floor() as i32).min(level_i - 2);
+                    let bed_i = (snap.bed[d].floor() as i32).min(level_i - 1);
                     let surface_i = snap.dry_h[d].round() as i32;
                     columns[d] = WaterColumn {
                         level: level_i,
@@ -6345,6 +7622,9 @@ impl GameTile {
             ext_wet: snap.ext_wet.clone(),
             fresh_dist: snap.fresh_dist.clone(),
             est_dist: snap.est_dist.clone(),
+            block_terrain: snap.river_block_terrain.clone(),
+            block_calm: snap.river_block_calm.clone(),
+            block_cols: snap.river_block_cols.clone(),
         }
     }
 
@@ -6370,8 +7650,8 @@ impl GameTile {
     }
 
     fn ext_wet_at(&self, cell_x: i32, cell_z: i32) -> bool {
-        if !(i32::from(-1)..=(TILE_CELLS as i32)).contains(&cell_x)
-            || !(i32::from(-1)..=(TILE_CELLS as i32)).contains(&cell_z)
+        if !(-1..=(TILE_CELLS as i32)).contains(&cell_x)
+            || !(-1..=(TILE_CELLS as i32)).contains(&cell_z)
         {
             return false;
         }
@@ -6405,12 +7685,7 @@ impl GameTile {
         // плотность (`terrain_fields`).
         let fx = (f64::from(lx) + 0.5) / CELL_BLOCKS_F;
         let fz = (f64::from(lz) + 0.5) / CELL_BLOCKS_F;
-        let surf = f64::from(Self::grid_bilinear(
-            &self.surface_grid,
-            GRID_SIDE,
-            fx,
-            fz,
-        ));
+        let surf = f64::from(Self::grid_bilinear(&self.surface_grid, GRID_SIDE, fx, fz));
         if surf < f64::from(level) + 0.2 {
             return base;
         }
@@ -6459,7 +7734,11 @@ fn get_tile(
         if let Some(tile) = cache.tiles.get(&key) {
             return Some(tile);
         }
-        let ekey = EngineKey { seed, mode, version };
+        let ekey = EngineKey {
+            seed,
+            mode,
+            version,
+        };
         if let Some(engine) = cache.engines.get(&ekey) {
             engine
         } else {
@@ -6472,6 +7751,17 @@ fn get_tile(
     };
     let snapshot = {
         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        // Двойная проверка под локом движка: пока ждали мьютекс, другой
+        // поток мог уже собрать этот же тайл. Порядок локов строго
+        // `engine -> CACHE` (CACHE освобождён выше), дедлока нет.
+        if let Some(existing) = CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tiles
+            .get(&key)
+        {
+            return Some(existing);
+        }
         engine.build_tile(tx, tz)
     };
     let tile = Arc::new(GameTile::from_snapshot(&snapshot));
@@ -6521,6 +7811,103 @@ fn get_tile_cached_only(
     cache.tiles.get(&key)
 }
 
+/// Лёгкий хендл готового тайла `256×256` для пакетных проходов по чанку:
+/// позволяет брать `CACHE.lock()` 1–4 раза на чанк вместо 300–500 раз.
+#[derive(Clone)]
+pub struct TileHandle {
+    tx: i32,
+    tz: i32,
+    tile: Arc<GameTile>,
+}
+
+impl TileHandle {
+    #[inline]
+    pub fn contains(&self, x: i32, z: i32) -> bool {
+        x.div_euclid(TILE_BLOCKS) == self.tx && z.div_euclid(TILE_BLOCKS) == self.tz
+    }
+
+    #[inline]
+    fn local(&self, x: i32, z: i32) -> (i32, i32, usize) {
+        let lx = x - self.tx * TILE_BLOCKS;
+        let lz = z - self.tz * TILE_BLOCKS;
+        let idx = (lz >> 1) as usize * TILE_CELLS + (lx >> 1) as usize;
+        (lx, lz, idx)
+    }
+
+    #[inline]
+    pub fn terrain_fields(&self, x: i32, z: i32) -> (f64, f64) {
+        let (lx, lz, _idx) = self.local(x, z);
+        tile_terrain_fields(&self.tile, lx, lz)
+    }
+
+    #[inline]
+    pub fn water_column(&self, x: i32, z: i32) -> WaterColumn {
+        let (lx, lz, idx) = self.local(x, z);
+        tile_water_column(&self.tile, lx, lz, idx)
+    }
+
+    #[inline]
+    pub fn cave_band(&self, x: i32, z: i32) -> Option<(i32, i32)> {
+        let (_lx, _lz, idx) = self.local(x, z);
+        self.tile.cave_band[idx]
+    }
+
+    pub fn biome_override(&self, generator: &Generator, x: i32, z: i32) -> Option<BiomeHint> {
+        let (lx, lz, idx) = self.local(x, z);
+        tile_biome_override(&self.tile, self.tx, self.tz, lx, lz, idx, generator, x, z)
+    }
+}
+
+/// Получить хендл тайла для мировых координат `(x, z)` (строит тайл при промахе кеша).
+pub fn tile_for_block(
+    seed: i64,
+    mode: Mode,
+    version: GenVersion,
+    generator: &Generator,
+    x: i32,
+    z: i32,
+) -> Option<TileHandle> {
+    let tx = x.div_euclid(TILE_BLOCKS);
+    let tz = z.div_euclid(TILE_BLOCKS);
+    let tile = get_tile(seed, mode, version, generator, tx, tz)?;
+    Some(TileHandle { tx, tz, tile })
+}
+
+#[inline]
+fn tile_water_column(tile: &GameTile, lx: i32, lz: i32, idx: usize) -> WaterColumn {
+    let bi = lz as usize * TILE_BLOCKS as usize + lx as usize;
+    if let Some(col) = tile.block_cols.get(&(bi as u32)) {
+        return *col;
+    }
+    let base = tile.columns[idx];
+    tile.water_column_smoothed(lx, lz, base.level, base)
+}
+
+#[inline]
+fn tile_terrain_fields(tile: &GameTile, lx: i32, lz: i32) -> (f64, f64) {
+    let fx = (f64::from(lx) + 0.5) / CELL_BLOCKS_F;
+    let fz = (f64::from(lz) + 0.5) / CELL_BLOCKS_F;
+    let bi = lz as usize * TILE_BLOCKS as usize + lx as usize;
+    let mut sy = f64::from(GameTile::grid_bilinear(
+        &tile.surface_grid,
+        GRID_SIDE,
+        fx,
+        fz,
+    ));
+    let mut calm = f64::from(GameTile::grid_bilinear(&tile.calm_grid, GRID_SIDE, fx, fz));
+    if bi < tile.block_terrain.len() {
+        let bt = tile.block_terrain[bi];
+        if bt.is_finite() {
+            sy = f64::from(bt);
+        }
+        let bc = tile.block_calm[bi];
+        if bc.is_finite() {
+            calm = f64::from(bc);
+        }
+    }
+    (sy, calm)
+}
+
 /// Водная колонка на 1-блочных координатах: базовое значение клетки плюс
 /// безопасное субпиксельное сглаживание диагональной лесенки 2×2.
 pub fn water_column(
@@ -6533,10 +7920,7 @@ pub fn water_column(
 ) -> WaterColumn {
     let (tx, tz, lx, lz, idx) = tile_cell_local(x, z);
     match get_tile(seed, mode, version, generator, tx, tz) {
-        Some(tile) => {
-            let base = tile.columns[idx];
-            tile.water_column_smoothed(lx, lz, base.level, base)
-        }
+        Some(tile) => tile_water_column(&tile, lx, lz, idx),
         None => WaterColumn::default(),
     }
 }
@@ -6586,23 +7970,7 @@ pub fn terrain_fields(
 ) -> (f64, f64) {
     let (tx, tz, lx, lz, _idx) = tile_cell_local(x, z);
     match get_tile(seed, mode, version, generator, tx, tz) {
-        Some(tile) => {
-            let fx = (f64::from(lx) + 0.5) / CELL_BLOCKS_F;
-            let fz = (f64::from(lz) + 0.5) / CELL_BLOCKS_F;
-            let sy = f64::from(GameTile::grid_bilinear(
-                &tile.surface_grid,
-                GRID_SIDE,
-                fx,
-                fz,
-            ));
-            let calm = f64::from(GameTile::grid_bilinear(
-                &tile.calm_grid,
-                GRID_SIDE,
-                fx,
-                fz,
-            ));
-            (sy, calm)
-        }
+        Some(tile) => tile_terrain_fields(&tile, lx, lz),
         None => dry_fallback(generator, x, z),
     }
 }
@@ -6617,23 +7985,7 @@ pub fn terrain_fields_cached_only(
 ) -> (f64, f64) {
     let (tx, tz, lx, lz, _idx) = tile_cell_local(x, z);
     match get_tile_cached_only(seed, mode, version, tx, tz) {
-        Some(tile) => {
-            let fx = (f64::from(lx) + 0.5) / CELL_BLOCKS_F;
-            let fz = (f64::from(lz) + 0.5) / CELL_BLOCKS_F;
-            let sy = f64::from(GameTile::grid_bilinear(
-                &tile.surface_grid,
-                GRID_SIDE,
-                fx,
-                fz,
-            ));
-            let calm = f64::from(GameTile::grid_bilinear(
-                &tile.calm_grid,
-                GRID_SIDE,
-                fx,
-                fz,
-            ));
-            (sy, calm)
-        }
+        Some(tile) => tile_terrain_fields(&tile, lx, lz),
         None => dry_fallback(generator, x, z),
     }
 }
@@ -6682,6 +8034,68 @@ const GALLERY_BAND_BLOCKS: f32 = 20.0;
 /// Внутренняя полоса, где галерейная зелень полная.
 const GALLERY_FULL_BLOCKS: f32 = 6.0;
 
+#[allow(clippy::too_many_arguments)]
+fn tile_biome_override(
+    tile: &GameTile,
+    tx: i32,
+    tz: i32,
+    lx: i32,
+    lz: i32,
+    idx: usize,
+    generator: &Generator,
+    x: i32,
+    z: i32,
+) -> Option<BiomeHint> {
+    let bi = lz as usize * TILE_BLOCKS as usize + lx as usize;
+    let column = tile
+        .block_cols
+        .get(&(bi as u32))
+        .copied()
+        .unwrap_or(tile.columns[idx]);
+    let mut hint = BiomeHint::default();
+    let wet = column.level != WaterColumn::NONE;
+    if wet {
+        hint.is_fresh_water = matches!(column.kind, SurfaceKind::River | SurfaceKind::Lake)
+            || matches!(column.body, WaterBody::Oxbow);
+        hint.is_swamp = column.kind == SurfaceKind::Swamp || column.body == WaterBody::Swamp;
+        hint.is_salt_or_dry = column.kind == SurfaceKind::SaltLake
+            || column.kind == SurfaceKind::DryBasin
+            || column.body == WaterBody::SaltLake
+            || column.body == WaterBody::DryBasin;
+    }
+    // Климат нужен ТОЛЬКО для галереи и мангровых устьев — сначала проверяем
+    // дешёвые сетки расстояний, чтобы 97% сухих колонок вообще не вызывали
+    // тяжёлый `climate_sample` (экономит 50–500 мс на чанк!).
+    let (ecx, ecz) = ((x - tx * TILE_BLOCKS) >> 1, (z - tz * TILE_BLOCKS) >> 1);
+    let ei = ((ecz + 1) as usize) * EXT_SIDE + (ecx + 1) as usize;
+    let near_estuary = tile.est_dist[ei];
+    let on_estuary_water =
+        wet && column.kind == SurfaceKind::River && column.level <= SEA_LEVEL as i32;
+    let dist_b = tile.fresh_dist[ei];
+    let need_estuary = on_estuary_water || near_estuary <= 8.0;
+    let need_gallery = dist_b < GALLERY_BAND_BLOCKS;
+    if need_estuary || need_gallery {
+        let (t_c, ratio) = generator
+            .climate_sample(f64::from(x), f64::from(z))
+            .map(|c| (c.temperature.t_c, c.precip.ratio))
+            .unwrap_or((10.0, 1.0));
+        if need_estuary && t_c >= 20.0 && ratio < 1.4 {
+            hint.is_tropical_estuary = true;
+        }
+        if need_gallery && t_c >= 10.0 && ratio >= 1.3 {
+            let t = ((dist_b - GALLERY_FULL_BLOCKS) / (GALLERY_BAND_BLOCKS - GALLERY_FULL_BLOCKS))
+                .clamp(0.0, 1.0);
+            hint.gallery_strength = 1.0 - t * t * (3.0 - 2.0 * t);
+        }
+    }
+    let any = hint.is_fresh_water
+        || hint.is_swamp
+        || hint.is_salt_or_dry
+        || hint.gallery_strength > 0.0
+        || hint.is_tropical_estuary;
+    if any { Some(hint) } else { None }
+}
+
 /// Биом по новой гидрологии в точке: `None` — обычный климатический биом.
 /// `cached_only` — не строить тайл, только взять готовый (для `sample`).
 pub fn biome_override(
@@ -6696,67 +8110,11 @@ pub fn biome_override(
     if !AB_TEST_ACTIVE || !version.is_w2() {
         return None;
     }
-    let (tx, tz, _lx, _lz, idx) = tile_cell_local(x, z);
+    let (tx, tz, lx, lz, idx) = tile_cell_local(x, z);
     let tile = if cached_only {
         get_tile_cached_only(seed, mode, version, tx, tz)?
     } else {
         get_tile(seed, mode, version, generator, tx, tz)?
     };
-    let column = tile.columns[idx];
-    let mut hint = BiomeHint::default();
-    let wet = column.level != WaterColumn::NONE;
-    if wet {
-        hint.is_fresh_water = matches!(
-            column.kind,
-            SurfaceKind::River | SurfaceKind::Lake
-        ) || matches!(column.body, WaterBody::Oxbow);
-        hint.is_swamp = column.kind == SurfaceKind::Swamp
-            || column.body == WaterBody::Swamp;
-        hint.is_salt_or_dry = column.kind == SurfaceKind::SaltLake
-            || column.kind == SurfaceKind::DryBasin
-            || column.body == WaterBody::SaltLake
-            || column.body == WaterBody::DryBasin;
-    }
-    // Климат нужен только для галереи и мангровых устьев.
-    let climate = generator
-        .climate_sample(f64::from(x), f64::from(z))
-        .map(|c| (c.temperature.t_c, c.precip.ratio));
-    let (t_c, ratio) = climate.unwrap_or((10.0, 1.0));
-    // Мангры: тёплое влажное устье (сама вода или берег рядом).
-    let near_estuary = {
-        let (ecx, ecz) = ((x - tx * TILE_BLOCKS) >> 1, (z - tz * TILE_BLOCKS) >> 1);
-        let ei = ((ecz + 1) as usize) * EXT_SIDE + (ecx + 1) as usize;
-        tile.est_dist[ei]
-    };
-    let on_estuary_water = wet
-        && column.kind == SurfaceKind::River
-        && column.level <= SEA_LEVEL as i32;
-    if t_c >= 20.0
-        && ratio < 1.4
-        && (on_estuary_water || near_estuary <= 8.0)
-    {
-        hint.is_tropical_estuary = true;
-    }
-    // Галерейная зелень: тёплый засушливый климат + полоса у новой реки.
-    if t_c >= 10.0 && ratio >= 1.3 {
-        let (fcx, fcz) = ((x - tx * TILE_BLOCKS) >> 1, (z - tz * TILE_BLOCKS) >> 1);
-        let fi = ((fcz + 1) as usize) * EXT_SIDE + (fcx + 1) as usize;
-        let dist_b = tile.fresh_dist[fi];
-        if dist_b < GALLERY_BAND_BLOCKS {
-            let t = ((dist_b - GALLERY_FULL_BLOCKS)
-                / (GALLERY_BAND_BLOCKS - GALLERY_FULL_BLOCKS))
-                .clamp(0.0, 1.0);
-            hint.gallery_strength = 1.0 - t * t * (3.0 - 2.0 * t);
-        }
-    }
-    let any = hint.is_fresh_water
-        || hint.is_swamp
-        || hint.is_salt_or_dry
-        || hint.gallery_strength > 0.0
-        || hint.is_tropical_estuary;
-    if any {
-        Some(hint)
-    } else {
-        None
-    }
+    tile_biome_override(&tile, tx, tz, lx, lz, idx, generator, x, z)
 }

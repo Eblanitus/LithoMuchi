@@ -1,0 +1,1392 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Sandbox3D — Litospherity</title>
+<style>
+:root {
+  --bg-panel: rgba(13, 17, 24, 0.80);
+  --bg-card: rgba(255, 255, 255, 0.045);
+  --bg-hover: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #eaf0f8;
+  --muted: #8b9bb0;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.22);
+  --slot-a: #38bdf8;
+  --slot-b: #f59e0b;
+  --danger: #f87171;
+  --warn: #fb923c;
+  --purple: #d884ff;
+  --ok: #4ade80;
+  --mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+  --sans: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: linear-gradient(180deg, #5e94e4 0%, #9dc2ee 56%, #d5e6f8 100%);
+  font: 12px/1.4 var(--sans);
+  color: var(--text);
+  user-select: none;
+}
+
+canvas {
+  width: 100vw; height: 100vh; display: block; cursor: crosshair;
+}
+
+.glass {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+/* Crosshair during pointer lock */
+#xhair {
+  position: fixed; left: 50%; top: 50%;
+  width: 16px; height: 16px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0; transition: opacity 0.12s;
+  z-index: 20;
+}
+#xhair.on { opacity: 0.85; }
+#xhair::before, #xhair::after {
+  content: ''; position: absolute; background: #fff;
+  box-shadow: 0 0 2px rgba(0,0,0,0.9);
+}
+#xhair::before { left: 7px; top: 0; width: 2px; height: 16px; }
+#xhair::after { top: 7px; left: 0; height: 2px; width: 16px; }
+
+/* Top-left F3 telemetry */
+#f3 {
+  position: fixed; top: 12px; left: 12px;
+  min-width: 264px; max-width: 310px;
+  border-radius: 12px; padding: 10px 12px;
+  font: 11.5px/1.45 var(--mono);
+  z-index: 15;
+}
+.f3-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 6px; padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--sans); font-weight: 600; font-size: 12px;
+}
+.f3-fps {
+  font-family: var(--mono); font-size: 11px;
+  padding: 1px 6px; border-radius: 999px;
+  background: rgba(74, 222, 128, 0.16); color: var(--ok);
+}
+.f3-row {
+  display: flex; justify-content: space-between; gap: 10px;
+  color: var(--muted);
+}
+.f3-row b { color: var(--text); font-weight: 500; }
+.f3-chips {
+  display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px;
+  padding-top: 7px; border-top: 1px solid var(--border);
+}
+.chip {
+  font: 10.5px/1.2 var(--mono);
+  padding: 3px 6px; border-radius: 6px;
+  background: var(--bg-card); border: 1px solid var(--border);
+  color: var(--muted);
+}
+.chip b { color: var(--text); }
+.chip.bad { border-color: rgba(248,113,113,0.45); background: rgba(248,113,113,0.12); color: #fca5a5; }
+.chip.warn { border-color: rgba(251,146,60,0.45); background: rgba(251,146,60,0.12); color: #fdba74; }
+.chip.purp { border-color: rgba(216,132,255,0.45); background: rgba(216,132,255,0.12); color: #e9d5ff; }
+.chip.cyan { border-color: rgba(56,189,248,0.4); background: rgba(56,189,248,0.12); color: #bae6fd; }
+.chip.diff {
+  width: 100%; display: flex; justify-content: space-between;
+  border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.10); color: #fecaca;
+}
+
+/* Top-center Slot A / B bar */
+#slotbar {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 7px; border-radius: 12px;
+  z-index: 16; max-width: calc(100vw - 640px);
+}
+.slot-pill {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--bg-card); color: var(--muted);
+  cursor: pointer; font-size: 11.5px; white-space: nowrap;
+  max-width: 165px; overflow: hidden;
+  transition: all 0.12s;
+}
+.slot-pill span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.slot-pill:hover { background: var(--bg-hover); color: var(--text); }
+.slot-pill .dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted);
+}
+.slot-pill[data-slot="A"].active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.65); color: #e0f2fe;
+}
+.slot-pill[data-slot="A"].active .dot { background: var(--slot-a); box-shadow: 0 0 8px var(--slot-a); }
+.slot-pill[data-slot="B"].active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.65); color: #fef3c7;
+}
+.slot-pill[data-slot="B"].active .dot { background: var(--slot-b); box-shadow: 0 0 8px var(--slot-b); }
+
+.bar-btn {
+  padding: 5px 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--text); cursor: pointer; font-size: 11px; white-space: nowrap;
+  transition: background 0.12s;
+}
+.bar-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.bar-btn.accent { background: rgba(59, 130, 246, 0.24); border-color: rgba(59, 130, 246, 0.5); }
+.bar-btn.accent:hover { background: rgba(59, 130, 246, 0.36); }
+
+#spin {
+  display: none; align-items: center; gap: 6px;
+  padding: 4px 9px; border-radius: 8px;
+  background: rgba(59, 130, 246, 0.22); color: #bfdbfe;
+  font-size: 11px; white-space: nowrap;
+}
+#spin.on { display: flex; }
+.spinner {
+  width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid rgba(191,219,254,0.3);
+  border-top-color: #93c5fd;
+  animation: rot 0.7s linear infinite;
+}
+@keyframes rot { to { transform: rotate(360deg); } }
+
+/* Right inspector panel */
+#ctl-wrap {
+  position: fixed; top: 12px; right: 12px; bottom: 40px;
+  width: 296px; display: flex; flex-direction: column;
+  z-index: 15; transition: transform 0.18s ease;
+}
+#ctl-wrap.collapsed { transform: translateX(312px); }
+#ctl-toggle {
+  position: fixed; top: 12px; right: 12px;
+  z-index: 17; width: 30px; height: 30px;
+  border-radius: 9px; display: none;
+  align-items: center; justify-content: center;
+  cursor: pointer; color: var(--text); font-size: 14px;
+}
+#ctl-wrap.collapsed + #ctl-toggle { display: flex; }
+
+#ctl {
+  border-radius: 12px; padding: 10px 12px 12px;
+  overflow-y: auto; max-height: 100%;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255,255,255,0.2) transparent;
+}
+#ctl::-webkit-scrollbar { width: 6px; }
+#ctl::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 6px; }
+#ctl::-webkit-scrollbar-track { background: transparent; }
+
+.ctl-top {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 8px; padding-bottom: 7px;
+  border-bottom: 1px solid var(--border);
+}
+.ctl-title { font-weight: 700; font-size: 12.5px; letter-spacing: 0.2px; }
+.icon-btn {
+  width: 24px; height: 24px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--muted); cursor: pointer; font-size: 12px;
+  display: flex; align-items: center; justify-content: center;
+}
+.icon-btn:hover { background: var(--bg-hover); color: var(--text); }
+
+.sec {
+  margin-bottom: 10px; padding-bottom: 9px;
+  border-bottom: 1px solid var(--border);
+}
+.sec:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
+.sec-h {
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.6px; color: var(--muted);
+  margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center;
+}
+
+/* Version radio pills */
+.ver-list { display: flex; flex-direction: column; gap: 4px; }
+.ver-btn {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; text-align: left;
+  padding: 6px 9px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--text); cursor: pointer; font-size: 12px;
+  transition: all 0.12s;
+}
+.ver-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.ver-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.75);
+  color: #fff; font-weight: 600;
+}
+.ver-tag {
+  font: 10px/1 var(--mono); color: var(--muted);
+  padding: 2px 5px; border-radius: 4px; background: rgba(0,0,0,0.3);
+}
+.ver-btn.active .ver-tag { color: #93c5fd; background: rgba(59,130,246,0.28); }
+
+/* Toggle rows */
+.tog-row {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 5px 6px; margin: 2px -6px; border-radius: 7px;
+  cursor: pointer; transition: background 0.1s;
+}
+.tog-row:hover { background: var(--bg-card); }
+.tog-left { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.kbd {
+  font: 10px/1 var(--mono); color: var(--muted);
+  padding: 2px 5px; border-radius: 4px;
+  border: 1px solid var(--border-strong); background: rgba(0,0,0,0.35);
+}
+.switch {
+  position: relative; width: 32px; height: 18px; flex-shrink: 0;
+}
+.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.slider {
+  position: absolute; inset: 0; border-radius: 999px;
+  background: rgba(255,255,255,0.14); border: 1px solid var(--border);
+  transition: all 0.15s;
+}
+.slider::after {
+  content: ''; position: absolute; left: 2px; top: 2px;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: #cbd5e1; transition: transform 0.15s, background 0.15s;
+}
+.switch input:checked + .slider {
+  background: rgba(59, 130, 246, 0.65); border-color: #60a5fa;
+}
+.switch input:checked + .slider::after {
+  transform: translateX(14px); background: #fff;
+}
+.sub-legend {
+  font-size: 10px; color: var(--muted); margin: 0 0 4px 2px; line-height: 1.35;
+}
+
+/* Segmented pills (size / mode) */
+.seg {
+  display: flex; gap: 4px; background: rgba(0,0,0,0.28);
+  padding: 3px; border-radius: 8px; border: 1px solid var(--border);
+}
+.seg button {
+  flex: 1; border: 0; background: transparent; color: var(--muted);
+  padding: 4px 6px; border-radius: 6px; cursor: pointer;
+  font: 11.5px/1.2 var(--sans); transition: all 0.12s;
+}
+.seg button:hover { color: var(--text); }
+.seg button.active {
+  background: var(--accent); color: #fff; font-weight: 600;
+}
+
+/* Inputs */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px; }
+.field label {
+  display: block; font-size: 10.5px; color: var(--muted); margin-bottom: 2px;
+}
+.field input {
+  width: 100%; background: rgba(0,0,0,0.32); color: var(--text);
+  border: 1px solid var(--border); border-radius: 7px;
+  padding: 5px 8px; font: 12px var(--mono); outline: none;
+}
+.field input:focus { border-color: var(--accent); background: rgba(0,0,0,0.5); }
+
+.btn-primary {
+  width: 100%; padding: 7px 10px; border-radius: 8px; border: 0;
+  background: linear-gradient(180deg, #3b82f6, #2563eb);
+  color: #fff; font-weight: 600; font-size: 12px; cursor: pointer;
+  margin-top: 6px; transition: filter 0.12s;
+}
+.btn-primary:hover { filter: brightness(1.12); }
+
+/* Teleports */
+.tp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.tp-btn {
+  text-align: left; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--text); cursor: pointer; transition: all 0.12s;
+}
+.tp-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.tp-btn .tp-name { display: block; font-size: 11.5px; font-weight: 600; }
+.tp-btn .tp-xy { display: block; font: 10px var(--mono); color: var(--muted); }
+.tp-btn.map-btn {
+  background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.45);
+}
+.tp-btn.map-btn:hover { background: rgba(16, 185, 129, 0.28); }
+
+/* Bottom hint bar */
+#hint {
+  position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+  padding: 5px 12px; border-radius: 999px;
+  font-size: 11px; color: var(--muted); white-space: nowrap;
+  z-index: 14;
+}
+#hint span { display: inline-flex; align-items: center; gap: 4px; }
+
+/* 2D Minimap modal */
+#map {
+  position: fixed; inset: 0; background: rgba(7, 10, 16, 0.88);
+  backdrop-filter: blur(8px);
+  display: none; align-items: center; justify-content: center;
+  flex-direction: column; z-index: 50;
+}
+#map.open { display: flex; }
+#maptop {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 6px; margin-bottom: 6px; padding: 5px 12px; border-radius: 999px;
+  font: 12px var(--mono); color: #dbeafe; max-width: 92vw;
+}
+#maptop .lg { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+#maptop .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+#mapcenter {
+  padding: 3px 10px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border-strong); background: rgba(56, 189, 248, 0.14);
+  color: #dbeafe; font: 12px var(--mono);
+}
+#mapcenter:hover { background: rgba(56, 189, 248, 0.28); }
+#map-stage {
+  position: relative; display: inline-block; line-height: 0;
+  border-radius: 10px; overflow: hidden;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+}
+#mapimg {
+  max-width: 92vw; max-height: 85vh; display: block; cursor: crosshair;
+}
+#mapcv {
+  max-width: 92vw; max-height: 85vh; cursor: crosshair;
+  width: min(84vh, 88vw); height: min(84vh, 88vw);
+  image-rendering: pixelated; display: none;
+}
+#mapbox {
+  position: absolute; border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  pointer-events: none; box-shadow: 0 0 0 1px rgba(0,0,0,0.6);
+}
+#dot {
+  position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px;
+  background: #ef4444; border-radius: 50%; border: 2px solid #fff;
+  pointer-events: none; box-shadow: 0 0 6px rgba(0,0,0,0.8);
+}
+#mapinfo {
+  margin-top: 6px; padding: 5px 12px; border-radius: 999px;
+  font: 12px var(--mono); color: #dbeafe;
+}
+
+/* Toast notification */
+#toast {
+  position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%);
+  padding: 8px 14px; border-radius: 9px;
+  background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(96, 165, 250, 0.55);
+  backdrop-filter: blur(8px);
+  color: #e0f2fe; font-size: 12px; z-index: 60; display: none;
+}
+#toast.err {
+  background: rgba(153, 27, 27, 0.92); border: 1px solid #f87171;
+  color: #fee2e2;
+}
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="xhair"></div>
+
+<div id="f3" class="glass">…</div>
+
+<div id="slotbar" class="glass">
+  <button class="slot-pill active" id="pillA" data-slot="A">
+    <span class="dot"></span><span id="lblA">A: —</span>
+  </button>
+  <button class="slot-pill" id="pillB" data-slot="B">
+    <span class="dot"></span><span id="lblB">B: пусто</span>
+  </button>
+  <button class="bar-btn" id="bswap" title="Переключить слот A ↔ B (Tab)">A ↔ B <span class="kbd">Tab</span></button>
+  <button class="bar-btn" id="bsave" title="Скопировать текущий меш в другой слот">Копия в B</button>
+  <button class="bar-btn accent" id="bdryb" title="Загрузить dry (без рек) в слот B для сравнения">dry → B</button>
+  <div id="spin"><span class="spinner"></span><span id="spin-txt">Генерация…</span></div>
+</div>
+
+<div id="ctl-wrap">
+  <div id="ctl" class="glass">
+    <div class="ctl-top">
+      <span class="ctl-title">Litospherity · Sandbox 3D</span>
+      <button class="icon-btn" id="bcollapse" title="Свернуть панель">⟩</button>
+    </div>
+
+    <div class="sec">
+      <div class="sec-h"><span>Генератор рек</span><span class="kbd">1 клик</span></div>
+      <div class="ver-list" id="verlist">
+        <button class="ver-btn active" data-ver="w"><span>v1-dev-w (старый)</span><span class="ver-tag">w</span></button>
+        <button class="ver-btn" data-ver="w2"><span>v1-dev-w2 (ab_water)</span><span class="ver-tag">w2</span></button>
+        <button class="ver-btn" data-ver="elastic"><span>Вариант 2 (elastic)</span><span class="ver-tag">elastic</span></button>
+        <button class="ver-btn" data-ver="astar2d"><span>Вариант 3 (2D-A*)</span><span class="ver-tag">astar2d</span></button>
+        <button class="ver-btn" data-ver="pflood"><span>Вариант 4 (Priority-Flood)</span><span class="ver-tag">pflood</span></button>
+        <button class="ver-btn" data-ver="dry"><span>Сухой рельеф (без рек)</span><span class="ver-tag">dry</span></button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-h"><span>Слои и диагностика</span></div>
+      <label class="tog-row">
+        <span class="tog-left">3D-шум Horizon</span>
+        <span class="switch"><input id="in3d" type="checkbox" checked><span class="slider"></span></span>
+      </label>
+      <label class="tog-row">
+        <span class="tog-left">Ванильный factor в долине <span class="kbd">F</span></span>
+        <span class="switch"><input id="ivf" type="checkbox"><span class="slider"></span></span>
+      </label>
+      <label class="tog-row">
+        <span class="tog-left">Прорыв перемычек (pflood) <span class="kbd">B</span></span>
+        <span class="switch"><input id="ibreach" type="checkbox" checked><span class="slider"></span></span>
+      </label>
+      <label class="tog-row">
+        <span class="tog-left">Срез vs dry <span class="kbd">V</span></span>
+        <span class="switch"><input id="idiff" type="checkbox"><span class="slider"></span></span>
+      </label>
+      <div class="sub-legend"><b style="color:#f87171">красный призрак</b> — съедено · <b style="color:#facc15">жёлтый</b> — насыпано</div>
+      <label class="tog-row">
+        <span class="tog-left">3D-пещеры</span>
+        <span class="switch"><input id="icaves" type="checkbox"><span class="slider"></span></span>
+      </label>
+      <label class="tog-row">
+        <span class="tog-left">Подсветка губ / протечек</span>
+        <span class="switch"><input id="ihl" type="checkbox"><span class="slider"></span></span>
+      </label>
+      <div class="sub-legend"><b style="color:#f87171">протечка</b> · <b style="color:#fb923c">губа</b> · <b style="color:#d884ff">окоп</b></div>
+      <label class="tog-row">
+        <span class="tog-left">Сетка блоков <span class="kbd">G</span></span>
+        <span class="switch"><input id="igrid" type="checkbox"><span class="slider"></span></span>
+      </label>
+    </div>
+
+    <div class="sec">
+      <div class="sec-h"><span>Область и мир</span></div>
+      <div class="grid2">
+        <div class="field"><label for="ix">Центр X</label><input id="ix" type="number" value="58"></div>
+        <div class="field"><label for="iz">Центр Z</label><input id="iz" type="number" value="-131"></div>
+      </div>
+      <div class="field" style="margin-bottom:6px">
+        <label>Размер (блоки)</label>
+        <div class="seg" id="segsz">
+          <button data-val="128">128</button>
+          <button data-val="256" class="active">256</button>
+          <button data-val="384">384</button>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label for="iseed">Seed</label><input id="iseed" type="number" value="42"></div>
+        <div class="field">
+          <label>Режим</label>
+          <div class="seg" id="segmode">
+            <button data-val="gameplay" class="active">Game</button>
+            <button data-val="scientific">Sci</button>
+          </div>
+        </div>
+      </div>
+      <button class="btn-primary" id="bload">Перезагрузить область (Enter)</button>
+    </div>
+
+    <div class="sec">
+      <div class="sec-h"><span>Телепорты</span></div>
+      <div class="tp-grid">
+        <button class="tp-btn" data-x="58" data-z="-131"><span class="tp-name">Спавн</span><span class="tp-xy">58, -131</span></button>
+        <button class="tp-btn" data-x="30" data-z="-290"><span class="tp-name">Устье</span><span class="tp-xy">30, -290</span></button>
+        <button class="tp-btn" data-x="2394" data-z="-1386"><span class="tp-name">Губа</span><span class="tp-xy">2394, -1386</span></button>
+        <button class="tp-btn" data-x="3300" data-z="-8200"><span class="tp-name">Горы</span><span class="tp-xy">3300, -8200</span></button>
+        <button class="tp-btn" data-x="210" data-z="1100"><span class="tp-name">Слияние</span><span class="tp-xy">210, 1100</span></button>
+        <button class="tp-btn map-btn" id="bmap"><span class="tp-name">2D-карта</span><span class="tp-xy">клавиша M</span></button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-h"><span>Озёра в области (pflood)</span><span class="kbd" id="lakes-count">—</span></div>
+      <div class="tp-grid" id="lake-chips"></div>
+    </div>
+  </div>
+</div>
+<button id="ctl-toggle" class="glass" title="Развернуть панель">⟨</button>
+
+<div id="map">
+  <div id="maptop" class="glass">
+    <span id="mapver">Карта: —</span>
+    <span class="lg"><i class="sw" style="background:#2e74bc"></i>океан</span>
+    <span class="lg"><i class="sw" style="background:#2ca8dc"></i>озёра</span>
+    <span class="lg"><i class="sw" style="background:#52e0ff"></i>реки</span>
+    <button id="mapcenter" type="button">Центр по камере</button>
+  </div>
+  <div id="map-stage">
+    <img id="mapimg" alt="2D карта 4096x4096">
+    <canvas id="mapcv" width="256" height="256"></canvas>
+    <div id="mapbox"></div>
+    <div id="dot"></div>
+  </div>
+  <div id="mapinfo" class="glass">клик — перелёт в точку · M / Esc — закрыть</div>
+</div>
+
+<div id="hint" class="glass">
+  <span><span class="kbd">WASD</span> полёт</span>
+  <span><span class="kbd">Space</span>/<span class="kbd">Shift</span> высота</span>
+  <span><span class="kbd">Ctrl</span> ×3</span>
+  <span><span class="kbd">Колесо</span> скорость</span>
+  <span><span class="kbd">Tab</span> A/B</span>
+  <span><span class="kbd">V</span> срез</span>
+  <span><span class="kbd">F</span> factor</span>
+  <span><span class="kbd">M</span> карта</span>
+  <span><span class="kbd">H</span> UI</span>
+</div>
+<div id="toast"></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv');
+const gl = cv.getContext('webgl2', { antialias: true, alpha: true, premultipliedAlpha: false });
+if (!gl) { document.body.textContent = 'WebGL2 не поддерживается'; throw new Error('no webgl2'); }
+
+const VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aColor;
+layout(location=2) in vec2 aUV;
+layout(location=3) in float aTile;
+uniform mat4 uMVP;
+out vec4 vColor; out vec3 vWorld; out vec2 vUV; out float vTile;
+void main(){
+  vColor = aColor; vWorld = aPos; vUV = aUV; vTile = aTile;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec4 vColor; in vec3 vWorld; in vec2 vUV; in float vTile;
+uniform vec3 uCamPos; uniform vec3 uFogColor; uniform vec2 uFogRange; uniform float uGrid;
+uniform sampler2D uAtlas;
+out vec4 frag;
+void main(){
+  vec2 uv = (vec2(mod(vTile, 8.0), floor(vTile / 8.0)) + clamp(vUV, 0.001, 0.999)) / vec2(8.0, 4.0);
+  vec4 tex = texture(uAtlas, uv);
+  vec4 c = vec4(vColor.rgb * tex.rgb, vColor.a * tex.a);
+  if (uGrid > 0.5) {
+    vec3 e = 0.5 - abs(fract(vWorld) - 0.5);
+    float m = min(min(e.x, e.y), e.z);
+    if (m < 0.045) c.rgb *= 0.82;
+  }
+  float d = distance(vWorld, uCamPos);
+  float t = clamp((d - uFogRange.x) / max(1.0, uFogRange.y - uFogRange.x), 0.0, 1.0);
+  c.rgb = mix(c.rgb, uFogColor, t * t);
+  frag = c;
+}`;
+
+function compileShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const U = {
+  mvp: gl.getUniformLocation(prog, 'uMVP'),
+  cam: gl.getUniformLocation(prog, 'uCamPos'),
+  fogc: gl.getUniformLocation(prog, 'uFogColor'),
+  fogr: gl.getUniformLocation(prog, 'uFogRange'),
+  grid: gl.getUniformLocation(prog, 'uGrid'),
+};
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const bufO = gl.createBuffer(), bufW = gl.createBuffer(), bufI = gl.createBuffer();
+function bindAttr(buf) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 20, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 2, gl.UNSIGNED_BYTE, false, 20, 16);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 1, gl.UNSIGNED_BYTE, false, 20, 18);
+}
+
+// --- Процедурный 8×8 пиксельный атлас (64×32 RGBA, NEAREST) ---
+const TS = 8, AC = 8, AR = 4;
+const atlas = new Uint8Array(AC * TS * AR * TS * 4);
+function h2(x, y, s) {
+  let h = (x * 374761393 + y * 668265263 + s * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function px(t, fn) {
+  const ox = (t % AC) * TS, oy = ((t / AC) | 0) * TS;
+  for (let y = 0; y < TS; y++) for (let x = 0; x < TS; x++) {
+    const p = fn(x, y);
+    const i = ((oy + y) * (AC * TS) + ox + x) * 4;
+    atlas[i] = p[0]; atlas[i + 1] = p[1]; atlas[i + 2] = p[2];
+    atlas[i + 3] = p.length > 3 ? p[3] : 255;
+  }
+}
+const vary = (base, x, y, s, amt) =>
+  base.map(v => Math.max(0, Math.min(255, v + (h2(x, y, s) - 0.5) * amt)) | 0);
+const GREEN = [106, 170, 64], DIRT = [134, 96, 67], SNOW = [242, 246, 250];
+px(0, (x, y) => vary(h2(x, y, 11) > 0.82 ? [128, 190, 78] : GREEN, x, y, 1, 34));
+px(1, (x, y) => y < 2 + (h2(x, 7, 2) > 0.5 ? 1 : 0) ? vary(GREEN, x, y, 3, 26) : vary(DIRT, x, y, 4, 26));
+px(2, (x, y) => vary(h2(x, y, 5) > 0.86 ? [150, 112, 80] : DIRT, x, y, 6, 26));
+px(3, (x, y) => h2(x, y, 7) > 0.84 ? [138, 132, 126] : vary([111, 76, 50], x, y, 8, 22));
+px(4, (x, y) => vary([127, 127, 127], x, y, 9, 20).map(v => h2(x, 0, 10) > 0.8 ? v - 14 : v));
+px(5, (x, y) => ((x % 4 === 0) || (y % 4 === 0) || h2(x, y, 12) > 0.9) ? [86, 86, 88] : vary([138, 138, 140], x, y, 13, 22));
+px(6, (x, y) => vary([219, 207, 163], x, y, 14, 14));
+px(7, (x, y) => vary(y % 3 === 0 ? [200, 184, 138] : [216, 201, 155], x, y, 15, 10));
+px(8, (x, y) => { const r = h2(x, y, 16); return r > 0.72 ? [160, 150, 140] : r < 0.3 ? [100, 92, 88] : [132, 124, 118]; });
+px(9, (x, y) => vary([159, 164, 177], x, y, 17, 10));
+px(10, (x, y) => vary(h2(x, y, 18) > 0.8 ? [62, 46, 34] : [82, 60, 44], x, y, 19, 12));
+px(11, (x, y) => vary(h2(x, y, 20) > 0.78 ? [92, 148, 66] : [74, 122, 52], x, y, 21, 24));
+px(12, (x, y) => h2(x, y, 22) > 0.85 ? [214, 230, 246] : SNOW);
+px(13, (x, y) => y < 2 + (h2(x, 7, 23) > 0.5 ? 1 : 0) ? SNOW : vary(DIRT, x, y, 24, 20));
+px(14, (x, y) => vary(h2(x, y, 25) > 0.82 ? [240, 238, 228] : [226, 222, 210], x, y, 26, 12));
+px(15, (x, y) => vary([108, 112, 104], x, y, 27, 16));
+px(16, (x, y) => h2(x, y, 28) > 0.82 ? [245, 250, 255] : [225, 235, 248]);
+px(17, (x, y) => ((x ^ y) & 1) ? [255, 60, 60] : [198, 18, 18]);
+px(18, (x, y) => ((x ^ y) & 1) ? [255, 160, 40] : [208, 96, 8]);
+px(19, (x, y) => ((x ^ y) & 1) ? [226, 64, 255] : [168, 20, 210]);
+px(20, (x, y) => {
+  const r = h2(x, y, 29);
+  const base = r > 0.8 ? [214, 238, 255] : r < 0.28 ? [112, 170, 230] : [160, 206, 246];
+  return vary(base, x, y, 30, 16);
+});
+
+const texAtlas = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, texAtlas);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, AC * TS, AR * TS, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.uniform1i(gl.getUniformLocation(prog, 'uAtlas'), 0);
+
+let idxQuads = 0;
+function ensureIndices(quads) {
+  if (quads <= idxQuads) return;
+  idxQuads = Math.max(quads, 1 << 14);
+  const n = idxQuads * 6, idx = new Uint32Array(n);
+  for (let i = 0, q = 0; i < n; i += 6, q += 4) {
+    idx[i] = q; idx[i + 1] = q + 1; idx[i + 2] = q + 2;
+    idx[i + 3] = q; idx[i + 4] = q + 2; idx[i + 5] = q + 3;
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufI);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+}
+gl.enable(gl.DEPTH_TEST);
+gl.disable(gl.CULL_FACE);
+gl.clearColor(0, 0, 0, 0);
+
+// --- Состояние UI и камеры (сохраняется в localStorage) ---
+const VER_SHORT = { w: 'w', w2: 'w2', elastic: 'elastic', astar2d: 'astar2d', pflood: 'pflood', dry: 'dry' };
+const state = {
+  ver: 'astar2d', size: 256, mode: 'gameplay',
+};
+const cam = { x: 58, y: 115, z: -131, yaw: 0.6, pitch: -0.35, speed: 60 };
+let hasSavedCam = false;
+let urlOverride = false;
+
+function restoreState() {
+  try {
+    const raw = localStorage.getItem('litho_sandbox3d_v2');
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    if (s.ver && VER_SHORT[s.ver]) state.ver = s.ver;
+    if ([128, 256, 384].includes(s.size)) state.size = s.size;
+    if (s.mode === 'gameplay' || s.mode === 'scientific') state.mode = s.mode;
+    if (typeof s.x === 'number') $('ix').value = s.x;
+    if (typeof s.z === 'number') $('iz').value = s.z;
+    if (typeof s.seed === 'number') $('iseed').value = s.seed;
+    if (typeof s.n3d === 'boolean') $('in3d').checked = s.n3d;
+    if (typeof s.vf === 'boolean') $('ivf').checked = s.vf;
+    if (typeof s.breach === 'boolean') $('ibreach').checked = s.breach;
+    else $('ibreach').checked = true;
+    if (typeof s.diff === 'boolean') $('idiff').checked = s.diff;
+    if (typeof s.caves === 'boolean') $('icaves').checked = s.caves;
+    if (typeof s.hl === 'boolean') $('ihl').checked = s.hl;
+    if (typeof s.grid === 'boolean') $('igrid').checked = s.grid;
+    if (s.cam && Number.isFinite(s.cam.x)) {
+      Object.assign(cam, s.cam);
+      hasSavedCam = true;
+    }
+  } catch {}
+}
+function persistState() {
+  if (urlOverride) return;
+  try {
+    localStorage.setItem('litho_sandbox3d_v2', JSON.stringify({
+      ver: state.ver, size: state.size, mode: state.mode,
+      x: $('ix').value | 0, z: $('iz').value | 0, seed: $('iseed').value | 0,
+      n3d: $('in3d').checked, vf: $('ivf').checked, breach: $('ibreach').checked,
+      diff: $('idiff').checked, caves: $('icaves').checked, hl: $('ihl').checked,
+      grid: $('igrid').checked,
+      cam: { x: cam.x, y: cam.y, z: cam.z, yaw: cam.yaw, pitch: cam.pitch, speed: cam.speed },
+    }));
+  } catch {}
+}
+function syncControlsUI() {
+  for (const b of document.querySelectorAll('#verlist .ver-btn')) {
+    b.classList.toggle('active', b.dataset.ver === state.ver);
+  }
+  for (const b of document.querySelectorAll('#segsz button')) {
+    b.classList.toggle('active', Number(b.dataset.val) === state.size);
+  }
+  for (const b of document.querySelectorAll('#segmode button')) {
+    b.classList.toggle('active', b.dataset.val === state.mode);
+  }
+}
+restoreState();
+
+const keys = {};
+const slots = { A: null, B: null };
+let active = 'A';
+let uiHidden = false;
+let openMapOnLoad = false;
+let toastTimer = null;
+let abortCtl = null;
+
+function setUiHidden(hidden) {
+  uiHidden = hidden;
+  for (const id of ['f3', 'slotbar', 'ctl-wrap', 'ctl-toggle', 'hint']) {
+    $(id).classList.toggle('hidden', uiHidden);
+  }
+}
+
+function applyUrlOverrides() {
+  const p = new URLSearchParams(location.search);
+  const known = [
+    'ver', 'x', 'z', 'size', 'seed', 'mode', 'n3d', 'vf', 'breach', 'diff',
+    'caves', 'hl', 'grid', 'cam', 'noui', 'openmap',
+  ];
+  if (!known.some(k => p.has(k))) return;
+  urlOverride = true;
+  const ver = p.get('ver');
+  if (ver && VER_SHORT[ver]) state.ver = ver;
+  const size = Number(p.get('size'));
+  if ([128, 256, 384].includes(size)) state.size = size;
+  const mode = p.get('mode');
+  if (mode === 'gameplay' || mode === 'scientific') state.mode = mode;
+  for (const [k, id] of [['x', 'ix'], ['z', 'iz'], ['seed', 'iseed']]) {
+    if (!p.has(k)) continue;
+    const n = Number(p.get(k));
+    if (Number.isFinite(n)) $(id).value = Math.trunc(n);
+  }
+  for (const [k, id] of [
+    ['n3d', 'in3d'], ['vf', 'ivf'], ['breach', 'ibreach'], ['diff', 'idiff'],
+    ['caves', 'icaves'], ['hl', 'ihl'], ['grid', 'igrid'],
+  ]) {
+    if (!p.has(k)) continue;
+    const v = (p.get(k) || '').toLowerCase();
+    $(id).checked = v === '1' || v === 'true' || v === 'on';
+  }
+  if (p.has('x') || p.has('z')) hasSavedCam = false;
+  if (p.has('cam')) {
+    const vals = (p.get('cam') || '').split(',').map(Number);
+    if (vals.length >= 5 && vals.slice(0, 5).every(Number.isFinite)) {
+      cam.x = vals[0];
+      cam.y = vals[1];
+      cam.z = vals[2];
+      cam.yaw = vals[3];
+      cam.pitch = vals[4];
+      hasSavedCam = true;
+    }
+  }
+  if (p.get('noui') === '1' || p.get('noui') === 'true') setUiHidden(true);
+  if (p.get('openmap') === '1' || p.get('openmap') === 'true') openMapOnLoad = true;
+}
+applyUrlOverrides();
+syncControlsUI();
+
+function showToast(msg, isErr = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.toggle('err', !!isErr);
+  t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.style.display = 'none'; }, 4000);
+}
+
+function makeLabel(ver, opts) {
+  const parts = [VER_SHORT[ver] || ver];
+  if (!opts.noise3d) parts.push('2D');
+  if (opts.vf && ver !== 'dry') parts.push('vf');
+  if (opts.breach && ver === 'pflood') parts.push('прорыв');
+  if (opts.diff && ver !== 'dry') parts.push('срез');
+  if (opts.caves) parts.push('пещ');
+  return parts.join(' · ');
+}
+
+function updateSlotBar() {
+  $('pillA').classList.toggle('active', active === 'A');
+  $('pillB').classList.toggle('active', active === 'B');
+  $('lblA').textContent = 'A: ' + (slots.A ? slots.A.label : 'пусто');
+  $('lblB').textContent = 'B: ' + (slots.B ? slots.B.label : 'пусто');
+  $('bsave').textContent = active === 'A' ? 'Копия → B' : 'Копия → A';
+}
+
+function cur() { return slots[active]; }
+function activate(slot) {
+  active = slot;
+  const m = cur();
+  updateSlotBar();
+  if (!m) return;
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufO);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(m.op), gl.STATIC_DRAW);
+  bindAttr(bufO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufW);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(m.wa), gl.STATIC_DRAW);
+  ensureIndices(Math.max(m.oq, m.wq));
+}
+
+async function fetchChunkMesh(verOverride, targetSlot, moveCam) {
+  const ver = verOverride || state.ver;
+  const opts = {
+    x: $('ix').value | 0, z: $('iz').value | 0, size: state.size,
+    seed: $('iseed').value | 0, mode: state.mode, ver,
+    noise3d: $('in3d').checked ? 1 : 0,
+    vf: $('ivf').checked ? 1 : 0,
+    breach: $('ibreach').checked ? 1 : 0,
+    diff_dry: $('idiff').checked ? 1 : 0,
+    caves: $('icaves').checked ? 1 : 0,
+    highlight: $('ihl').checked ? 1 : 0,
+  };
+  if (ver === 'dry') { opts.diff_dry = 0; opts.vf = 0; }
+  const q = new URLSearchParams(opts).toString();
+
+  if (abortCtl) abortCtl.abort();
+  abortCtl = new AbortController();
+  const myCtl = abortCtl;
+  $('spin-txt').textContent = `Загрузка ${VER_SHORT[ver]}…`;
+  $('spin').classList.add('on');
+  persistState();
+
+  try {
+    const r = await fetch('/api/chunk?' + q, { signal: myCtl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + await r.text());
+    const ab = await r.arrayBuffer();
+    if (myCtl.signal.aborted) return;
+    const u8 = new Uint8Array(ab, 0, 4);
+    const magic = String.fromCharCode(u8[0], u8[1], u8[2], u8[3]);
+    if (magic !== 'L3D3') throw new Error('Неверный формат: ' + magic);
+    const dv = new DataView(ab);
+    const oq = dv.getUint32(36, true), wq = dv.getUint32(40, true);
+    const m = {
+      label: makeLabel(ver, { noise3d: !!opts.noise3d, vf: !!opts.vf, breach: !!opts.breach, diff: !!opts.diff_dry, caves: !!opts.caves }),
+      op: ab.slice(76, 76 + oq * 80),
+      wa: ab.slice(76 + oq * 80, 76 + oq * 80 + wq * 80),
+      oq, wq,
+      meta: {
+        x0: dv.getInt32(4, true), z0: dv.getInt32(8, true), size: dv.getInt32(12, true),
+        yMin: dv.getInt32(16, true), yMax: dv.getInt32(20, true),
+        camX: dv.getFloat32(24, true), camY: dv.getFloat32(28, true), camZ: dv.getFloat32(32, true),
+        buildMs: dv.getUint32(44, true), leaks: dv.getUint32(48, true),
+        lips: dv.getUint32(52, true), trenches: dv.getUint32(56, true),
+        river: dv.getUint32(60, true), lake: dv.getUint32(64, true),
+        cut: dv.getUint32(68, true), fill: dv.getUint32(72, true),
+      },
+    };
+    const slotName = targetSlot || active;
+    slots[slotName] = m;
+    if (slotName === active) {
+      activate(active);
+    } else {
+      updateSlotBar();
+    }
+    if (moveCam) {
+      cam.x = m.meta.camX; cam.y = m.meta.camY; cam.z = m.meta.camZ;
+      persistState();
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') showToast('Ошибка: ' + e.message, true);
+  } finally {
+    if (abortCtl === myCtl) $('spin').classList.remove('on');
+  }
+}
+
+let lakeList = [];
+let lakeCycles = {};
+let lakeReq = 0;
+function renderLakes() {
+  const box = $('lake-chips');
+  box.textContent = '';
+  if (state.ver !== 'pflood') {
+    const s = document.createElement('span');
+    s.className = 'tp-xy';
+    s.textContent = 'доступно в режиме pflood';
+    box.appendChild(s);
+    $('lakes-count').textContent = '—';
+    return;
+  }
+  if (!lakeList.length) {
+    const s = document.createElement('span');
+    s.className = 'tp-xy';
+    s.textContent = 'в этой области озёр нет';
+    box.appendChild(s);
+    $('lakes-count').textContent = '0';
+    return;
+  }
+  $('lakes-count').textContent = String(lakeList.length);
+  const groups = new Map();
+  for (const l of lakeList) {
+    if (!groups.has(l.kind)) groups.set(l.kind, []);
+    groups.get(l.kind).push(l);
+  }
+  for (const [kind, list] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
+    const first = list[0];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tp-btn';
+    btn.dataset.kind = String(kind);
+    const name = document.createElement('span');
+    name.className = 'tp-name';
+    name.textContent = `${first.name} (${list.length})`;
+    const xy = document.createElement('span');
+    xy.className = 'tp-xy';
+    xy.textContent = `${Math.round(first.x)}, ${Math.round(first.z)}`;
+    btn.append(name, xy);
+    btn.addEventListener('click', () => teleportLake(kind));
+    box.appendChild(btn);
+  }
+}
+async function refreshLakes() {
+  const req = ++lakeReq;
+  if (state.ver !== 'pflood') {
+    lakeList = [];
+    renderLakes();
+    return;
+  }
+  try {
+    const q = new URLSearchParams({
+      x: $('ix').value | 0, z: $('iz').value | 0,
+      seed: $('iseed').value | 0, mode: state.mode,
+      breach: $('ibreach').checked ? 1 : 0,
+    });
+    const r = await fetch('/api/lakes?' + q);
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    const list = await r.json();
+    if (req !== lakeReq) return;
+    lakeList = Array.isArray(list) ? list : [];
+    renderLakes();
+  } catch (e) {
+    if (req !== lakeReq) return;
+    lakeList = [];
+    renderLakes();
+    console.error('lakes', e);
+  }
+}
+function teleportLake(kind) {
+  const list = lakeList.filter(l => l.kind === kind);
+  if (!list.length) return;
+  const idx = (lakeCycles[kind] || 0) % list.length;
+  lakeCycles[kind] = idx + 1;
+  const l = list[idx];
+  $('ix').value = Math.round(l.x);
+  $('iz').value = Math.round(l.z);
+  showToast(`Озеро: ${l.name} (${list.length}) → ${Math.round(l.x)}, ${Math.round(l.z)}`);
+  loadChunk(true);
+}
+
+function loadChunk(moveCam) {
+  refreshLakes();
+  return fetchChunkMesh(null, active, moveCam);
+}
+
+function resize() {
+  cv.width = cv.clientWidth * devicePixelRatio;
+  cv.height = cv.clientHeight * devicePixelRatio;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize);
+resize();
+
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+}
+function mul(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  }
+  return o;
+}
+
+let frames = 0, fps = 0, lastFpsT = performance.now(), lastT = performance.now(), lastSaveT = 0;
+function draw(now) {
+  requestAnimationFrame(draw);
+  const dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
+  frames++;
+  if (now - lastFpsT > 400) {
+    fps = Math.round(frames * 1000 / (now - lastFpsT));
+    frames = 0; lastFpsT = now;
+  }
+  const m = cur();
+  if (m) {
+    const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw);
+    const sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+    const f = [sy * cp, sp, cy * cp], r = [-cy, 0, sy];
+    const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    const boost = (keys['ControlLeft'] || keys['ControlRight']) ? 3 : 1;
+    const v = cam.speed * boost * dt;
+    const fw = (keys['KeyW'] ? 1 : 0) - (keys['KeyS'] ? 1 : 0);
+    const st = (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0);
+    let moved = false;
+    if (fw) { cam.x += f[0] * v * fw; cam.y += f[1] * v * fw; cam.z += f[2] * v * fw; moved = true; }
+    if (st) { cam.x += r[0] * v * st; cam.z += r[2] * v * st; moved = true; }
+    if (keys['Space']) { cam.y += v; moved = true; }
+    if (keys['ShiftLeft'] || keys['ShiftRight']) { cam.y -= v; moved = true; }
+    if (moved && now - lastSaveT > 500) { persistState(); lastSaveT = now; }
+
+    const dot = a => a[0] * cam.x + a[1] * cam.y + a[2] * cam.z;
+    const view = [r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -dot(r), -dot(u), dot(f), 1];
+    const proj = perspective(1.15, cv.width / cv.height, 0.1, 4000);
+    const mvp = mul(proj, view);
+
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniformMatrix4fv(U.mvp, false, mvp);
+    gl.uniform3f(U.cam, cam.x, cam.y, cam.z);
+    gl.uniform3f(U.fogc, 0.72, 0.82, 0.93);
+    const size = m.meta.size;
+    gl.uniform2f(U.fogr, size * 0.75, size * 2.5);
+    gl.uniform1f(U.grid, $('igrid').checked ? 1 : 0);
+    gl.bindVertexArray(vao);
+    if (m.oq) {
+      bindAttr(bufO);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufI);
+      gl.drawElements(gl.TRIANGLES, m.oq * 6, gl.UNSIGNED_INT, 0);
+    }
+    if (m.wq) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      bindAttr(bufW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufI);
+      gl.drawElements(gl.TRIANGLES, m.wq * 6, gl.UNSIGNED_INT, 0);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+  }
+  updateF3();
+}
+
+let lastF3Html = '';
+function updateF3() {
+  if (uiHidden) return;
+  const slot = cur();
+  const m = slot && slot.meta;
+  const yawDeg = (((cam.yaw * 57.2958) % 360) + 360) % 360;
+  let html = `<div class="f3-head"><span>Слот ${active}: ${slot ? slot.label : '—'}</span><span class="f3-fps">${fps} FPS</span></div>`;
+  html += `<div class="f3-row"><span>XYZ</span><b>${cam.x.toFixed(1)} / ${cam.y.toFixed(1)} / ${cam.z.toFixed(1)}</b></div>`;
+  html += `<div class="f3-row"><span>Взгляд · Скорость</span><b>${yawDeg.toFixed(0)}° / ${(cam.pitch * 57.2958).toFixed(0)}° · ${cam.speed | 0} бл/с</b></div>`;
+  if (slot && m) {
+    html += `<div class="f3-row"><span>Сборка · Граней</span><b>${m.buildMs} мс · ${(slot.oq + slot.wq).toLocaleString()}</b></div>`;
+    html += `<div class="f3-chips">`;
+    html += `<span class="chip ${m.leaks ? 'bad' : ''}">Протечки <b>${m.leaks}</b></span>`;
+    html += `<span class="chip ${m.lips ? 'warn' : ''}">Губы <b>${m.lips}</b></span>`;
+    html += `<span class="chip ${m.trenches ? 'purp' : ''}">Окопы <b>${m.trenches}</b></span>`;
+    html += `<span class="chip cyan">Реки <b>${m.river}</b></span>`;
+    html += `<span class="chip">Озёра <b>${m.lake}</b></span>`;
+    if (m.cut > 0 || m.fill > 0) {
+      html += `<span class="chip diff"><span>Срез vs dry: <b>−${m.cut.toLocaleString()}</b></span><span>насыпано <b>+${m.fill.toLocaleString()}</b></span></span>`;
+    }
+    html += `</div>`;
+  }
+  if (html !== lastF3Html) {
+    $('f3').innerHTML = html;
+    lastF3Html = html;
+  }
+}
+
+// --- Управление камерой ---
+let dragging = false, lastMouseX = 0, lastMouseY = 0;
+cv.addEventListener('mousedown', e => {
+  if (e.button === 0) {
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    lastMouseX = e.clientX; lastMouseY = e.clientY;
+    if (!document.pointerLockElement) {
+      dragging = true;
+      cv.requestPointerLock && cv.requestPointerLock();
+    }
+  }
+});
+document.addEventListener('pointerlockchange', () => {
+  const locked = !!document.pointerLockElement;
+  dragging = locked;
+  $('xhair').classList.toggle('on', locked);
+  if (!locked) persistState();
+});
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement) {
+    const sens = 0.0025;
+    cam.yaw -= e.movementX * sens;
+    cam.pitch = Math.max(-1.55, Math.min(1.55, cam.pitch - e.movementY * sens));
+  } else if (dragging) {
+    const dx = e.clientX - lastMouseX, dy = e.clientY - lastMouseY;
+    lastMouseX = e.clientX; lastMouseY = e.clientY;
+    const sens = 0.005;
+    cam.yaw -= dx * sens;
+    cam.pitch = Math.max(-1.55, Math.min(1.55, cam.pitch - dy * sens));
+  }
+});
+addEventListener('mouseup', () => { if (dragging && !document.pointerLockElement) persistState(); dragging = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; dragging = false; });
+
+function blurNow(el) { el && el.blur && el.blur(); }
+
+// --- Кнопки и автозагрузка ---
+for (const b of document.querySelectorAll('#verlist .ver-btn')) {
+  b.addEventListener('click', () => {
+    blurNow(b);
+    state.ver = b.dataset.ver;
+    syncControlsUI();
+    loadChunk(false);
+  });
+}
+for (const b of document.querySelectorAll('#segsz button')) {
+  b.addEventListener('click', () => {
+    blurNow(b);
+    state.size = Number(b.dataset.val);
+    syncControlsUI();
+    loadChunk(false);
+  });
+}
+for (const b of document.querySelectorAll('#segmode button')) {
+  b.addEventListener('click', () => {
+    blurNow(b);
+    state.mode = b.dataset.val;
+    syncControlsUI();
+    loadChunk(false);
+  });
+}
+for (const id of ['in3d', 'ivf', 'ibreach', 'idiff', 'icaves', 'ihl']) {
+  $(id).addEventListener('change', () => { blurNow($(id)); loadChunk(false); });
+}
+$('igrid').addEventListener('change', () => { blurNow($('igrid')); persistState(); });
+
+$('bload').addEventListener('click', () => { blurNow($('bload')); loadChunk(false); });
+$('pillA').addEventListener('click', () => { blurNow($('pillA')); activate('A'); });
+$('pillB').addEventListener('click', () => { blurNow($('pillB')); if (slots.B) activate('B'); else fetchChunkMesh(null, 'B', false).then(() => activate('B')); });
+
+function swap() {
+  const other = active === 'A' ? 'B' : 'A';
+  if (!slots[other]) { showToast(`Слот ${other} пуст — нажми «Копия» или «dry → B»`); return; }
+  activate(other);
+}
+$('bswap').addEventListener('click', () => { blurNow($('bswap')); swap(); });
+$('bsave').addEventListener('click', () => {
+  blurNow($('bsave'));
+  if (!slots[active]) return;
+  const other = active === 'A' ? 'B' : 'A';
+  slots[other] = slots[active];
+  updateSlotBar();
+});
+$('bdryb').addEventListener('click', () => {
+  blurNow($('bdryb'));
+  fetchChunkMesh('dry', 'B', false);
+});
+
+for (const b of document.querySelectorAll('.tp-btn[data-x]')) {
+  b.addEventListener('click', () => {
+    blurNow(b);
+    $('ix').value = b.dataset.x;
+    $('iz').value = b.dataset.z;
+    loadChunk(true);
+  });
+}
+
+$('bcollapse').addEventListener('click', () => { blurNow($('bcollapse')); $('ctl-wrap').classList.add('collapsed'); });
+$('ctl-toggle').addEventListener('click', () => { blurNow($('ctl-toggle')); $('ctl-wrap').classList.remove('collapsed'); });
+
+addEventListener('keydown', e => {
+  const el = document.activeElement;
+  if (el && el.tagName === 'INPUT' && el.type !== 'checkbox') {
+    if (e.code === 'Enter') { el.blur(); loadChunk(false); }
+    return;
+  }
+  if (e.code === 'Escape' && mapOpen) { toggleMap(); return; }
+  keys[e.code] = true;
+  if (e.code === 'Tab') { e.preventDefault(); swap(); }
+  if (e.code === 'Enter') loadChunk(false);
+  if (e.code === 'KeyM') toggleMap();
+  if (e.code === 'KeyV') { $('idiff').checked = !$('idiff').checked; loadChunk(false); }
+  if (e.code === 'KeyF') { $('ivf').checked = !$('ivf').checked; loadChunk(false); }
+  if (e.code === 'KeyB') { $('ibreach').checked = !$('ibreach').checked; loadChunk(false); }
+  if (e.code === 'KeyG') { $('igrid').checked = !$('igrid').checked; persistState(); }
+  if (e.code === 'KeyH') setUiHidden(!uiHidden);
+  if (e.code === 'KeyQ') cam.speed = Math.max(10, cam.speed - 10);
+  if (e.code === 'KeyE') cam.speed = Math.min(200, cam.speed + 10);
+  if (e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('wheel', e => {
+  if (e.target && e.target.closest && e.target.closest('#ctl')) return;
+  cam.speed = Math.max(10, Math.min(200, cam.speed - Math.sign(e.deltaY) * 10));
+}, { passive: true });
+
+// --- 2D-карта ---
+let mapOpen = false;
+let mapBounds = { ox: -2048, oz: -2048, span: 4096 };
+let mapActiveEl = $('mapimg');
+let mapReq = 0;
+
+function isW2Static() {
+  return state.ver === 'w2'
+    && (($('iseed').value | 0) === 42)
+    && state.mode === 'gameplay'
+    && Math.abs(cam.x) < 1950 && Math.abs(cam.z) < 1950;
+}
+function showStaticMap() {
+  mapReq++;
+  mapActiveEl = $('mapimg');
+  mapBounds = { ox: -2048, oz: -2048, span: 4096 };
+  $('mapcv').style.display = 'none';
+  $('mapimg').style.display = 'block';
+  $('mapimg').onload = updateMapMarkers;
+  $('mapimg').src = '/api/minimap?ts=' + Date.now();
+  $('mapver').textContent = 'Карта: w2 · 4096×4096';
+  $('mapinfo').textContent = 'клик — перелёт в точку · M / Esc — закрыть';
+  updateMapMarkers();
+}
+async function loadLiveMapAt(cx, cz) {
+  const req = ++mapReq;
+  const ver = state.ver;
+  const seed = $('iseed').value | 0;
+  const mode = state.mode;
+  const breach = $('ibreach').checked ? 1 : 0;
+  const breachTag = ver === 'pflood' && breach ? ' (прорыв)' : '';
+  const verLabel = `${VER_SHORT[ver] || ver}${breachTag}`;
+  const el = $('mapcv');
+  const ctx = el.getContext('2d');
+  mapActiveEl = el;
+  $('mapimg').style.display = 'none';
+  el.style.display = 'block';
+  ctx.clearRect(0, 0, el.width, el.height);
+  $('dot').style.display = 'none';
+  $('mapbox').style.display = 'none';
+  $('mapver').textContent = `Карта: ${verLabel} · загрузка…`;
+  $('mapinfo').textContent = `Загрузка карты ${verLabel}…`;
+  try {
+    const url = `/api/minimap_live?ver=${encodeURIComponent(ver)}&x=${Math.round(cx)}&z=${Math.round(cz)}&seed=${seed}&mode=${encodeURIComponent(mode)}&breach=${breach}`;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error((await r.text()) || ('HTTP ' + r.status));
+    const buf = await r.arrayBuffer();
+    if (req !== mapReq || !mapOpen) return;
+    if (buf.byteLength < 24) throw new Error('короткий ответ');
+    const dv = new DataView(buf);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== 'L2D1') throw new Error('неверный формат карты');
+    const ox = dv.getInt32(4, true);
+    const oz = dv.getInt32(8, true);
+    const span = dv.getInt32(12, true);
+    const w = dv.getUint32(16, true);
+    const h = dv.getUint32(20, true);
+    if (buf.byteLength < 24 + w * h * 4) throw new Error('неполные данные карты');
+    if (el.width !== w) el.width = w;
+    if (el.height !== h) el.height = h;
+    const pixels = new Uint8ClampedArray(buf, 24, w * h * 4);
+    ctx.putImageData(new ImageData(pixels, w, h), 0, 0);
+    mapBounds = { ox, oz, span };
+    mapActiveEl = el;
+    $('mapver').textContent = `Карта: ${verLabel} · ${span}×${span}`;
+    $('mapinfo').textContent = 'клик — перелёт в точку · M / Esc — закрыть';
+    updateMapMarkers();
+  } catch (e) {
+    if (req !== mapReq) return;
+    $('mapver').textContent = `Карта: ${verLabel} · ошибка`;
+    $('mapinfo').textContent = `Ошибка карты: ${e && e.message ? e.message : e}`;
+    console.error('minimap_live', e);
+  }
+}
+function openMapViewAtCamera() {
+  if (isW2Static()) {
+    showStaticMap();
+  } else {
+    loadLiveMapAt(cam.x, cam.z);
+  }
+}
+function toggleMap() {
+  mapOpen = !mapOpen;
+  $('map').classList.toggle('open', mapOpen);
+  if (mapOpen) {
+    if (document.pointerLockElement) document.exitPointerLock();
+    openMapViewAtCamera();
+  } else {
+    mapReq++;
+  }
+}
+function updateMapMarkers() {
+  const el = mapActiveEl === $('mapcv') ? $('mapcv') : $('mapimg');
+  const w = el.clientWidth, h = el.clientHeight;
+  if (!w || !h) return;
+  const px = (cam.x - mapBounds.ox) / mapBounds.span * w;
+  const py = (cam.z - mapBounds.oz) / mapBounds.span * h;
+  const dot = $('dot');
+  dot.style.display = 'block';
+  dot.style.left = px + 'px';
+  dot.style.top = py + 'px';
+  const slot = cur();
+  const box = $('mapbox');
+  if (slot && slot.meta) {
+    const m = slot.meta;
+    box.style.display = 'block';
+    box.style.left = ((m.x0 - mapBounds.ox) / mapBounds.span * w) + 'px';
+    box.style.top = ((m.z0 - mapBounds.oz) / mapBounds.span * h) + 'px';
+    box.style.width = (m.size / mapBounds.span * w) + 'px';
+    box.style.height = (m.size / mapBounds.span * h) + 'px';
+  } else {
+    box.style.display = 'none';
+  }
+}
+function mapWorldAt(e) {
+  const r = e.currentTarget.getBoundingClientRect();
+  return {
+    wx: Math.round(mapBounds.ox + (e.clientX - r.left) / r.width * mapBounds.span),
+    wz: Math.round(mapBounds.oz + (e.clientY - r.top) / r.height * mapBounds.span),
+  };
+}
+$('bmap').addEventListener('click', () => { blurNow($('bmap')); toggleMap(); });
+$('mapcenter').addEventListener('click', () => { blurNow($('mapcenter')); openMapViewAtCamera(); });
+$('map').addEventListener('click', e => { if (e.target === $('map')) toggleMap(); });
+for (const el of [$('mapimg'), $('mapcv')]) {
+  el.addEventListener('mousemove', e => {
+    if (!mapOpen) return;
+    const p = mapWorldAt(e);
+    $('mapinfo').textContent = `Мир: X = ${p.wx}, Z = ${p.wz} · клик — перелёт в 3D · M / Esc — закрыть`;
+  });
+  el.addEventListener('click', e => {
+    if (!mapOpen) return;
+    const p = mapWorldAt(e);
+    $('ix').value = p.wx;
+    $('iz').value = p.wz;
+    toggleMap();
+    loadChunk(true);
+  });
+}
+
+updateSlotBar();
+requestAnimationFrame(draw);
+loadChunk(!hasSavedCam).then(() => {
+  if (openMapOnLoad && !mapOpen) toggleMap();
+});
+</script>
+</body>
+</html>

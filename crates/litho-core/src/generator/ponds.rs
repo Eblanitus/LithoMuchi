@@ -646,8 +646,8 @@ impl Generator {
     }
     pub(super) fn pond_hit(&self, x: f64, z: f64) -> Result<Option<Hit>, RiverNetError> {
         let (tx, tz) = ((x / 16.).floor() as i64, (z / 16.).floor() as i64);
-        let halo = (self.params.water.lake_calm_pad_blocks + self.params.water.calm_blocks[1])
-            .max(8.0);
+        let halo =
+            (self.params.water.lake_calm_pad_blocks + self.params.water.calm_blocks[1]).max(8.0);
         let ponds = self.pond_tiles.get_or_insert((tx, tz), || {
             let lo = Vec2::new(tx as f64 * 16., tz as f64 * 16.);
             let mut out = Vec::new();

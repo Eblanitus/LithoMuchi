@@ -417,6 +417,10 @@ pub struct Generator {
     /// Сухая поверхность `S` колонки для уровней воды (R2 §4): точки
     /// контуров и берегов спрашиваются многократно. Кэш — инфраструктура.
     dry_surface: Arc<crate::cache::ShardedCache<(i64, i64), Option<f64>>>,
+    /// Поля латтиса `surface_rect_dry` (C/E/W/PV/factor/S) из одного
+    /// сухого сэмпла (`SurfaceStage::Dry`) с кэшем, без уровней воды.
+    dry_lattice:
+        Arc<crate::cache::ShardedCache<(i64, i64), Option<(f64, f64, f64, f64, f64, f64)>>>,
     /// Д-059: лучи влаги в узлах решётки быстрого пути (только v1-dev).
     rays: Arc<crate::cache::ShardedCache<(i64, i64), Option<crate::climate::RayNode>>>,
     /// Д-059: счётчик посчитанных узлов, только для диагностики.
@@ -895,6 +899,10 @@ impl Generator {
                 COLUMN_CACHE_CAPACITY,
             )),
             dry_surface: Arc::new(crate::cache::ShardedCache::new(
+                shards,
+                COLUMN_CACHE_CAPACITY,
+            )),
+            dry_lattice: Arc::new(crate::cache::ShardedCache::new(
                 shards,
                 COLUMN_CACHE_CAPACITY,
             )),
@@ -1381,9 +1389,8 @@ impl Generator {
         // Внешние потоки префетча берутся из общего бюджета ThreadPermit:
         // сколько плат реально строятся одновременно, столько и доп. потоков
         // (ждущие на слотах ничего не держат).
-        let permit = crate::acquire_worker_threads(
-            workers.min(TOPO_PREFETCH_THREADS).min(missing.len()),
-        );
+        let permit =
+            crate::acquire_worker_threads(workers.min(TOPO_PREFETCH_THREADS).min(missing.len()));
         let threads = permit.total_threads();
         // Потоки, оставшиеся свободными, делятся между топографиями.
         let inner = (workers / threads.max(1)).max(1);
@@ -1473,8 +1480,9 @@ impl Generator {
                     })
             };
             let workers = worker_threads();
-            let permit =
-                crate::acquire_worker_threads(workers.min(TOPO_PREFETCH_THREADS).min(by_owner.len()));
+            let permit = crate::acquire_worker_threads(
+                workers.min(TOPO_PREFETCH_THREADS).min(by_owner.len()),
+            );
             let threads = permit.total_threads();
             let inner = (workers / threads.max(1)).max(1);
             let results: Vec<Result<NeighborStrip, RiverNetError>> = if threads >= 2 {
@@ -2921,12 +2929,7 @@ impl Generator {
     /// (`half < d_abs <= bank_edge`) ищет в четырёх соседних колонках мокрое
     /// ядро русла с более высоким зеркалом. Если оно есть, берег обязан быть
     /// не ниже него (§4, п. 2). Возвращает максимальный такой уровень.
-    fn bank_neighbor_level(
-        &self,
-        x: f64,
-        z: f64,
-        water: &HydrologySample,
-    ) -> Option<f64> {
+    fn bank_neighbor_level(&self, x: f64, z: f64, water: &HydrologySample) -> Option<f64> {
         if !self.params.version.is_water_update() {
             return None;
         }
@@ -2937,8 +2940,7 @@ impl Generator {
         }
         let l = self.params.block.l_blocks;
         let w_blocks = (hit.core_l * l).max(1.0);
-        let braided =
-            hit.valley_class == crate::water_profile::ValleyClass::Braided;
+        let braided = hit.valley_class == crate::water_profile::ValleyClass::Braided;
         let estuary = water.estuary.clamp(0.0, 1.0);
         let half = if braided {
             1.25 * w_blocks
@@ -3395,27 +3397,38 @@ impl Generator {
             });
         }
         let apply_water = stage != SurfaceStage::Dry;
-        let geometry = self.cached_hydrology_queries(x, z, apply_water)?;
-        let water = hydrology::resolve(geometry.channels, geometry.lakes, climate, &self.params);
-        // §4, п. 5 (Д-127): `v1-dev-r2` меняет только слой воды. Поля и рельеф
-        // обязаны совпасть с `v1-dev` побитово, поэтому C/E/W/биом и `S`
-        // считаются по гидрологии с пределом R1, а версия с уровнями идёт
-        // только в `with_water` и в `SurfaceFields.hydrology`. Иначе высокое
-        // озеро в R2 перестаёт быть `DeferredWater`, меняет сушу против
-        // `v1-dev` — и вода стоит на земле, которой мир не строил.
-        // Геометрия для полей и для слоя воды разная: `geometry` (с уровнями)
-        // остаётся версионной, а поля R2 берут R1-геометрию из кэша `false`.
-        let mut terrain_water = if self.params.version.is_water_relief_r2() {
-            let fields_geometry = self.cached_hydrology_queries(x, z, false)?;
-            hydrology::resolve_with_limit(
-                fields_geometry.channels,
-                fields_geometry.lakes,
-                climate,
-                &self.params,
-                self.params.hydrology.r1_max_level_km,
-            )
+        let water_update = self.params.version.is_water_update();
+        let (water, mut terrain_water) = if !apply_water && water_update {
+            // В водном обновлении `dry` (`S0` и `dry_vanilla_lattice`) строится
+            // строго по до-водным полям `base`/`pv_relief`/`e_km` и не зависит
+            // от старых рек/озёр — пропускаем `cached_hydrology_queries`.
+            let empty = HydrologySample::default();
+            (empty, empty)
         } else {
-            water
+            let geometry = self.cached_hydrology_queries(x, z, apply_water)?;
+            let water =
+                hydrology::resolve(geometry.channels, geometry.lakes, climate, &self.params);
+            // §4, п. 5 (Д-127): `v1-dev-r2` меняет только слой воды. Поля и рельеф
+            // обязаны совпасть с `v1-dev` побитово, поэтому C/E/W/биом и `S`
+            // считаются по гидрологии с пределом R1, а версия с уровнями идёт
+            // только в `with_water` и в `SurfaceFields.hydrology`. Иначе высокое
+            // озеро в R2 перестаёт быть `DeferredWater`, меняет сушу против
+            // `v1-dev` — и вода стоит на земле, которой мир не строил.
+            // Геометрия для полей и для слоя воды разная: `geometry` (с уровнями)
+            // остаётся версионной, а поля R2 берут R1-геометрию из кэша `false`.
+            let terrain_water = if self.params.version.is_water_relief_r2() {
+                let fields_geometry = self.cached_hydrology_queries(x, z, false)?;
+                hydrology::resolve_with_limit(
+                    fields_geometry.channels,
+                    fields_geometry.lakes,
+                    climate,
+                    &self.params,
+                    self.params.hydrology.r1_max_level_km,
+                )
+            } else {
+                water
+            };
+            (water, terrain_water)
         };
         let pond = if stage == SurfaceStage::Complete
             && self.params.version.is_water_update()
@@ -3481,7 +3494,6 @@ impl Generator {
         } else {
             None
         };
-        let water_update = self.params.version.is_water_update();
         let river_hydrology = HydrologySample {
             channels: water.channels,
             ..terrain_water
@@ -4242,6 +4254,36 @@ impl Generator {
         Ok(self.dry_surface.get_or_insert(key, || value))
     }
 
+    /// Поля латтиса для `VanillaTerrain::surface_rect_dry`: `(c, e, w, pv,
+    /// factor, surface_y)` из одного сухого сэмпла (`SurfaceStage::Dry`) с
+    /// кэшем — без `pond_hit` и без уровней воды.
+    pub fn dry_vanilla_lattice(
+        &self,
+        x: f64,
+        z: f64,
+    ) -> Result<Option<(f64, f64, f64, f64, f64, f64)>, RiverNetError> {
+        let key = (x.to_bits() as i64, z.to_bits() as i64);
+        if let Some(hit) = self.dry_lattice.get(key) {
+            return Ok(hit);
+        }
+        let value = self.try_sample_with(x, z, SurfaceStage::Dry)?.map(|full| {
+            let pv = if self.params.version.is_water_update() && full.world.height.calm < 1.0 {
+                -1.0
+            } else {
+                full.world.pv
+            };
+            (
+                full.vanilla.c,
+                full.vanilla.e,
+                full.vanilla.w,
+                pv,
+                full.world.height.factor,
+                full.world.height.surface_y,
+            )
+        });
+        Ok(self.dry_lattice.get_or_insert(key, || value))
+    }
+
     /// `apply_water = false` — колонка без выреза воды (сухая поверхность `S`).
     fn try_sample_with(
         &self,
@@ -4410,6 +4452,10 @@ impl Generator {
             COLUMN_CACHE_CAPACITY,
         ));
         self.dry_surface = Arc::new(crate::cache::ShardedCache::new(
+            self.params.lattice.cache_shards.max(1),
+            COLUMN_CACHE_CAPACITY,
+        ));
+        self.dry_lattice = Arc::new(crate::cache::ShardedCache::new(
             self.params.lattice.cache_shards.max(1),
             COLUMN_CACHE_CAPACITY,
         ));
@@ -4925,9 +4971,8 @@ impl Generator {
             })
             .filter(|(d, y, _)| *d <= beach && *y >= crate::height::SEA_LEVEL)
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        let river = river_hit.map(|(edge, level, hit)| {
-            (edge, level, SurfaceKind::River, hit.flow_class, Some(hit))
-        });
+        let river = river_hit
+            .map(|(edge, level, hit)| (edge, level, SurfaceKind::River, hit.flow_class, Some(hit)));
         let lake = water.lakes.shore_hit.and_then(|hit| {
             if !hit.kind.has_water() || hit.inside {
                 return None;
@@ -4938,7 +4983,13 @@ impl Generator {
                 crate::lake::LakeKind::SaltLake => SurfaceKind::SaltLake,
                 _ => SurfaceKind::InlandSea,
             };
-            Some((hit.distance_l * l, hit.level_blocks?, kind, FlowClass::Calm, None))
+            Some((
+                hit.distance_l * l,
+                hit.level_blocks?,
+                kind,
+                FlowClass::Calm,
+                None,
+            ))
         });
         let (_, level, kind, flow, chosen_hit) = [river, lake]
             .into_iter()

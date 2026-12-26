@@ -11,6 +11,7 @@ pub mod cave;
 pub mod density;
 pub mod flora;
 pub mod json;
+pub mod pflood_water;
 pub mod registry;
 pub mod vanilla_noise_core;
 pub mod vanilla_terrain;
@@ -74,15 +75,16 @@ impl Hooks for LitospherityMod {
         if WATER_UPDATE_PAUSED {
             return;
         }
+        // Отключаем ванильные каньоны (`minecraft:canyon`), оставляя ванильные пещеры.
+        registrar
+            .declare_biome_modifier(
+                "remove_vanilla_canyon",
+                canyon::remove_vanilla_canyon_modifier(),
+            )
+            .expect("litospherity:remove_vanilla_canyon biome modifier");
         if CUSTOM_CAVES_AND_CANYONS {
             let canyon = canyon::CanyonFeature::resolve(|id| registrar.block_key(id));
             registrar.register_feature_type(canyon::FEATURE_NAME, canyon::config_fields(), canyon);
-            registrar
-                .declare_biome_modifier(
-                    "remove_vanilla_canyon",
-                    canyon::remove_vanilla_canyon_modifier(),
-                )
-                .expect("litospherity:remove_vanilla_canyon biome modifier");
             registrar
                 .declare_biome_modifier("canyon", canyon::biome_modifier())
                 .expect("litospherity:canyon biome modifier");

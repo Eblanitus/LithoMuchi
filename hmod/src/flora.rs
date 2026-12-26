@@ -171,14 +171,25 @@ impl FeatureType for WaterFloraFeature {
                 let z = z0 - 1 + j as i32;
                 // Активная гидрология: при `AB_TEST_ACTIVE` — единый
                 // бесшовный движок `ab_water`, иначе — старый генератор.
-                columns[j * SIDE + i] = crate::ab_water::active_water_column(
-                    seed,
-                    mode,
-                    version,
-                    generator.as_ref(),
-                    x,
-                    z,
-                );
+                columns[j * SIDE + i] = if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+                    crate::pflood_water::active_water_column(
+                        seed,
+                        mode,
+                        version,
+                        generator.as_ref(),
+                        x,
+                        z,
+                    )
+                } else {
+                    crate::ab_water::active_water_column(
+                        seed,
+                        mode,
+                        version,
+                        generator.as_ref(),
+                        x,
+                        z,
+                    )
+                };
             }
         }
         if !columns_have_water(&columns) {

@@ -300,7 +300,10 @@ mod tests {
             .into_iter()
             .next()
             .expect("должна найтись хотя бы одна мокрая старица Oxbow в радиусе 20 км");
-        assert_eq!((col.body, col.bed_mat), (WaterBody::Oxbow, BedMaterial::Clay));
+        assert_eq!(
+            (col.body, col.bed_mat),
+            (WaterBody::Oxbow, BedMaterial::Clay)
+        );
         assert!(col.level > crate::height::SEA_LEVEL as i32);
         assert!(col.has_water() && col.bed < col.level && !col.wall_exempt);
         assert_eq!((col.info_code() >> 12) & 63, 16);

@@ -30,8 +30,8 @@ use mod_api::{
 };
 
 use crate::density::{
-    DEFAULT_VERSION, cached_water_cave_band, cached_water_cave_band_active,
-    estimate_river_width, estimate_river_width_active,
+    DEFAULT_VERSION, cached_water_cave_band, cached_water_cave_band_active, estimate_river_width,
+    estimate_river_width_active,
 };
 use crate::registry::{chunk_belongs_to_litospherity, generator_for, is_litospherity_world};
 
@@ -189,6 +189,7 @@ impl ChunkRng {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn next_bool(&mut self, prob: f64) -> bool {
         self.next_f64() < prob
     }
@@ -203,6 +204,7 @@ struct Waypoint {
     vert_r: f64,
 }
 
+#[allow(dead_code)]
 struct CavePlan {
     waypoints: Vec<Waypoint>,
     min_x: i32,
@@ -221,7 +223,11 @@ struct CavePlan {
 fn build_cave_plan(seed: i64, ocx: i32, ocz: i32, is_extra: bool) -> Option<CavePlan> {
     let mut rng = ChunkRng::for_chunk(seed, ocx, ocz);
 
-    let prob = if is_extra { CAVE_EXTRA_PROBABILITY } else { CAVE_PROBABILITY };
+    let prob = if is_extra {
+        CAVE_EXTRA_PROBABILITY
+    } else {
+        CAVE_PROBABILITY
+    };
     if rng.next_f64() >= prob {
         return None;
     }
@@ -328,6 +334,7 @@ fn build_cave_plan(seed: i64, ocx: i32, ocz: i32, is_extra: bool) -> Option<Cave
 /// - Large rivers (width >= SMALL_RIVER_WIDTH_THRESHOLD)
 /// - Lakes (wet columns with kind != River)
 /// - Submerged sea/ocean (surface < SEA_LEVEL)
+///
 /// Small rivers (width < SMALL_RIVER_WIDTH_THRESHOLD) are excluded.
 fn calculate_flood_level(
     generator: &litho_core::Generator,
@@ -342,8 +349,11 @@ fn calculate_flood_level(
         let tunnel_bottom_y = (wp.y - wp.vert_r).floor() as i32;
         let nx = wp.x.round() as i32;
         let nz = wp.z.round() as i32;
-        let column =
-            crate::ab_water::active_water_column(seed, mode, version, generator, nx, nz);
+        let column = if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+            crate::pflood_water::active_water_column(seed, mode, version, generator, nx, nz)
+        } else {
+            crate::ab_water::active_water_column(seed, mode, version, generator, nx, nz)
+        };
 
         let is_wet = column.level != litho_core::WaterColumn::NONE
             && (column.level > crate::water::SEA_LEVEL
@@ -382,7 +392,8 @@ fn calculate_flood_level(
         } else {
             crate::water::SEA_LEVEL
         };
-        max_flood_level = Some(max_flood_level.map_or(flood_candidate, |m: i32| m.max(flood_candidate)));
+        max_flood_level =
+            Some(max_flood_level.map_or(flood_candidate, |m: i32| m.max(flood_candidate)));
     }
 
     max_flood_level
@@ -407,14 +418,15 @@ fn fill_material_for_position(
 ) -> BlockState {
     // If this cave plan intersects a water body, flood all carved blocks
     // at or below the flood_level (communicating vessels principle)
-    if let Some(flood) = flood_level {
-        if by <= flood {
-            return context.state(feature.keys.water);
-        }
+    if let Some(flood) = flood_level
+        && by <= flood
+    {
+        return context.state(feature.keys.water);
     }
     let is_wet = column.level != litho_core::WaterColumn::NONE
         && (column.level > crate::water::SEA_LEVEL
-            || (column.level == crate::water::SEA_LEVEL && column.kind == litho_core::SurfaceKind::River));
+            || (column.level == crate::water::SEA_LEVEL
+                && column.kind == litho_core::SurfaceKind::River));
 
     if is_wet {
         // This is a wet column (river or lake)
@@ -429,7 +441,9 @@ fn fill_material_for_position(
                 return context.state(feature.keys.water);
             }
         }
-    } else if column.surface != litho_core::WaterColumn::NONE && column.surface < crate::water::SEA_LEVEL {
+    } else if column.surface != litho_core::WaterColumn::NONE
+        && column.surface < crate::water::SEA_LEVEL
+    {
         // Submerged sea column
         if column.bed != litho_core::WaterColumn::NONE {
             let bed = column.bed;
@@ -460,15 +474,15 @@ fn is_small_river_zone(
     let column = generator.water_column(f64::from(bx), f64::from(bz));
     let is_wet = column.level != litho_core::WaterColumn::NONE
         && (column.level > crate::water::SEA_LEVEL
-            || (column.level == crate::water::SEA_LEVEL && column.kind == litho_core::SurfaceKind::River));
+            || (column.level == crate::water::SEA_LEVEL
+                && column.kind == litho_core::SurfaceKind::River));
 
-    if is_wet && column.kind == litho_core::SurfaceKind::River {
-        if column.bed != litho_core::WaterColumn::NONE {
-            let width = estimate_river_width(generator, bx, bz);
-            if width < SMALL_RIVER_WIDTH_THRESHOLD {
-                return true;
-            }
-        }
+    if is_wet
+        && column.kind == litho_core::SurfaceKind::River
+        && column.bed != litho_core::WaterColumn::NONE
+        && estimate_river_width(generator, bx, bz) < SMALL_RIVER_WIDTH_THRESHOLD
+    {
+        return true;
     }
 
     // Check if this dry column has a cave band from a small river
@@ -481,14 +495,14 @@ fn is_small_river_zone(
                 let ncol = generator.water_column(f64::from(nx), f64::from(nz));
                 let n_is_wet = ncol.level != litho_core::WaterColumn::NONE
                     && (ncol.level > crate::water::SEA_LEVEL
-                        || (ncol.level == crate::water::SEA_LEVEL && ncol.kind == litho_core::SurfaceKind::River));
-                if n_is_wet && ncol.kind == litho_core::SurfaceKind::River {
-                    if ncol.bed != litho_core::WaterColumn::NONE {
-                        let width = estimate_river_width(generator, nx, nz);
-                        if width < SMALL_RIVER_WIDTH_THRESHOLD {
-                            return true;
-                        }
-                    }
+                        || (ncol.level == crate::water::SEA_LEVEL
+                            && ncol.kind == litho_core::SurfaceKind::River));
+                if n_is_wet
+                    && ncol.kind == litho_core::SurfaceKind::River
+                    && ncol.bed != litho_core::WaterColumn::NONE
+                    && estimate_river_width(generator, nx, nz) < SMALL_RIVER_WIDTH_THRESHOLD
+                {
+                    return true;
                 }
             }
         }
@@ -503,6 +517,7 @@ fn is_small_river_zone(
 /// blocks of water), **do not carve** the upper bank rim:
 /// - blocks with `by >= hi - 4` (top of the protective shell)
 /// - or in the band `[bed..=level + 2]` near water
+///
 /// For small rivers (W < 12.0): completely disable carving in the entire protective zone.
 #[derive(Clone, Copy)]
 struct ColumnCaveInfo {
@@ -522,14 +537,29 @@ fn compute_column_cave_info(
     bz: i32,
 ) -> ColumnCaveInfo {
     // Активная гидрология: колонки и полоса — из `ab_water`, если он включён.
-    let column =
-        crate::ab_water::active_water_column(seed, mode, version, generator, bx, bz);
+    let column = if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+        crate::pflood_water::active_water_column(seed, mode, version, generator, bx, bz)
+    } else {
+        crate::ab_water::active_water_column(seed, mode, version, generator, bx, bz)
+    };
     let band = cached_water_cave_band_active(generator, seed, mode, version, bx, bz);
-    compute_column_cave_info_with(generator, seed, mode, column, band, bx, bz, |x, z| {
-        crate::ab_water::active_water_column(seed, mode, version, generator, x, z)
-    }, |x, z| {
-        estimate_river_width_active(generator, seed, mode, version, x, z)
-    })
+    compute_column_cave_info_with(
+        generator,
+        seed,
+        mode,
+        column,
+        band,
+        bx,
+        bz,
+        |x, z| {
+            if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+                crate::pflood_water::active_water_column(seed, mode, version, generator, x, z)
+            } else {
+                crate::ab_water::active_water_column(seed, mode, version, generator, x, z)
+            }
+        },
+        |x, z| estimate_river_width_active(generator, seed, mode, version, x, z),
+    )
 }
 
 /// Старая гидрология (для тестов и `should_protect_bank_rim`).
@@ -543,9 +573,17 @@ fn compute_column_cave_info_legacy(
 ) -> ColumnCaveInfo {
     let column = generator.water_column(f64::from(bx), f64::from(bz));
     let band = cached_water_cave_band(generator, seed, bx, bz, mode);
-    compute_column_cave_info_with(generator, seed, mode, column, band, bx, bz, |x, z| {
-        generator.water_column(f64::from(x), f64::from(z))
-    }, |x, z| estimate_river_width(generator, x, z))
+    compute_column_cave_info_with(
+        generator,
+        seed,
+        mode,
+        column,
+        band,
+        bx,
+        bz,
+        |x, z| generator.water_column(f64::from(x), f64::from(z)),
+        |x, z| estimate_river_width(generator, x, z),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,10 +621,9 @@ fn compute_column_cave_info_with(
     if is_wet
         && column.kind == litho_core::SurfaceKind::River
         && column.bed != litho_core::WaterColumn::NONE
+        && river_width_at(bx, bz) < SMALL_RIVER_WIDTH_THRESHOLD
     {
-        if river_width_at(bx, bz) < SMALL_RIVER_WIDTH_THRESHOLD {
-            is_small_river_zone = true;
-        }
+        is_small_river_zone = true;
     }
 
     let mut near_water_min_bed = i32::MAX;
@@ -637,17 +674,17 @@ fn compute_column_cave_info_with(
 
 #[inline]
 fn should_protect_bank_rim_info(info: &ColumnCaveInfo, by: i32) -> bool {
-    if info.is_small_river_zone {
-        if let Some((lo, hi)) = info.band {
-            if by >= lo && by <= hi {
-                return true;
-            }
-        }
+    if info.is_small_river_zone
+        && let Some((lo, hi)) = info.band
+        && by >= lo
+        && by <= hi
+    {
+        return true;
     }
-    if let Some((_lo, hi)) = info.band {
-        if by >= hi.saturating_sub(4) {
-            return true;
-        }
+    if let Some((_lo, hi)) = info.band
+        && by >= hi.saturating_sub(4)
+    {
+        return true;
     }
     if info.near_water_min_bed <= info.near_water_max_top
         && by >= info.near_water_min_bed
@@ -816,7 +853,11 @@ impl FeatureType for CaveFeature {
                                     }
 
                                     let fill = fill_material_for_position(
-                                        self, context, &col_info.column, by, flood_level,
+                                        self,
+                                        context,
+                                        &col_info.column,
+                                        by,
+                                        flood_level,
                                     );
                                     if context.set_block([bx, by, bz], fill, flags) {
                                         carved_any = true;
@@ -959,9 +1000,8 @@ mod tests {
                 let col = g.water_column(f64::from(bx), f64::from(bz));
                 if col.level == litho_core::WaterColumn::NONE {
                     // Dry column - check if it has a band
-                    let band = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay);
-                    if band.is_some() {
-                        bank_pos = Some((bx, bz, band.unwrap()));
+                    if let Some(b) = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay) {
+                        bank_pos = Some((bx, bz, b));
                         break;
                     }
                 }
@@ -974,13 +1014,48 @@ mod tests {
         let (bx, bz, (lo, hi)) = bank_pos.expect("must find a dry bank column with band");
 
         // The bank rim (hi - 4 ..= hi) should be protected
-        assert!(should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, hi, bz));
-        assert!(should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, hi - 2, bz));
-        assert!(should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, hi - 4, bz));
+        assert!(should_protect_bank_rim(
+            &g,
+            seed,
+            Mode::Gameplay,
+            bx,
+            hi,
+            bz
+        ));
+        assert!(should_protect_bank_rim(
+            &g,
+            seed,
+            Mode::Gameplay,
+            bx,
+            hi - 2,
+            bz
+        ));
+        assert!(should_protect_bank_rim(
+            &g,
+            seed,
+            Mode::Gameplay,
+            bx,
+            hi - 4,
+            bz
+        ));
 
         // Deeper should not be protected
-        assert!(!should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, lo - 1, bz));
-        assert!(!should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, lo - 5, bz));
+        assert!(!should_protect_bank_rim(
+            &g,
+            seed,
+            Mode::Gameplay,
+            bx,
+            lo - 1,
+            bz
+        ));
+        assert!(!should_protect_bank_rim(
+            &g,
+            seed,
+            Mode::Gameplay,
+            bx,
+            lo - 5,
+            bz
+        ));
     }
 
     #[test]
@@ -996,7 +1071,8 @@ mod tests {
         // Position at the river bed should be "wet" and use water
         let is_wet = level != litho_core::WaterColumn::NONE
             && (level > crate::water::SEA_LEVEL
-                || (level == crate::water::SEA_LEVEL && col.kind == litho_core::SurfaceKind::River));
+                || (level == crate::water::SEA_LEVEL
+                    && col.kind == litho_core::SurfaceKind::River));
         assert!(is_wet);
         assert_ne!(bed, litho_core::WaterColumn::NONE, "river must have bed");
 
@@ -1020,7 +1096,8 @@ mod tests {
                 let col = g.water_column(f64::from(x), f64::from(z));
                 if col.level != litho_core::WaterColumn::NONE
                     && col.kind == litho_core::SurfaceKind::River
-                    && col.bed != litho_core::WaterColumn::NONE {
+                    && col.bed != litho_core::WaterColumn::NONE
+                {
                     let width = crate::density::estimate_river_width(&g, x, z);
                     if width < SMALL_RIVER_WIDTH_THRESHOLD {
                         small_river_pos = Some((x, z, width, col.bed, col.level));
@@ -1035,7 +1112,10 @@ mod tests {
 
         if let Some((rx, rz, width, _bed, _level)) = small_river_pos {
             // Verify it's actually a small river
-            assert!(width < SMALL_RIVER_WIDTH_THRESHOLD, "Found river width {width} >= threshold");
+            assert!(
+                width < SMALL_RIVER_WIDTH_THRESHOLD,
+                "Found river width {width} >= threshold"
+            );
 
             // The river column itself should be protected at and below bed (wet column protection)
             // But we test the dry bank protection for small rivers
@@ -1043,19 +1123,22 @@ mod tests {
             let mut bank_pos = None;
             for dx in -3..=3 {
                 for dz in -3..=3 {
-                    if dx == 0 && dz == 0 { continue; }
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
                     let bx = rx + dx;
                     let bz = rz + dz;
                     let col = g.water_column(f64::from(bx), f64::from(bz));
-                    if col.level == litho_core::WaterColumn::NONE {
-                        let band = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay);
-                        if band.is_some() {
-                            bank_pos = Some((bx, bz, band.unwrap()));
-                            break;
-                        }
+                    if col.level == litho_core::WaterColumn::NONE
+                        && let Some(b) = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay)
+                    {
+                        bank_pos = Some((bx, bz, b));
+                        break;
                     }
                 }
-                if bank_pos.is_some() { break; }
+                if bank_pos.is_some() {
+                    break;
+                }
             }
 
             if let Some((bx, bz, (lo, hi))) = bank_pos {
@@ -1087,7 +1170,9 @@ mod tests {
         let mut bank_pos = None;
         for dx in -3..=3 {
             for dz in -3..=3 {
-                if dx == 0 && dz == 0 { continue; }
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
                 let bx = RIVER.0 + dx;
                 let bz = RIVER.1 + dz;
                 let col = g.water_column(f64::from(bx), f64::from(bz));
@@ -1096,7 +1181,9 @@ mod tests {
                     break;
                 }
             }
-            if bank_pos.is_some() { break; }
+            if bank_pos.is_some() {
+                break;
+            }
         }
 
         let (bx, bz) = bank_pos.expect("must find a dry bank column");
@@ -1105,12 +1192,16 @@ mod tests {
         let col = g.water_column(f64::from(bx), f64::from(bz));
         let is_wet = col.level != litho_core::WaterColumn::NONE
             && (col.level > crate::water::SEA_LEVEL
-                || (col.level == crate::water::SEA_LEVEL && col.kind == litho_core::SurfaceKind::River));
+                || (col.level == crate::water::SEA_LEVEL
+                    && col.kind == litho_core::SurfaceKind::River));
         assert!(!is_wet, "Dry bank column should not be considered wet");
 
         // But it should have a water cave band from the nearby river
         let band = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay);
-        assert!(band.is_some(), "Dry bank column should have a water cave band");
+        assert!(
+            band.is_some(),
+            "Dry bank column should have a water cave band"
+        );
     }
 
     #[test]
@@ -1125,7 +1216,8 @@ mod tests {
                 let col = g.water_column(f64::from(x), f64::from(z));
                 if col.level != litho_core::WaterColumn::NONE
                     && col.kind == litho_core::SurfaceKind::River
-                    && col.bed != litho_core::WaterColumn::NONE {
+                    && col.bed != litho_core::WaterColumn::NONE
+                {
                     let width = crate::density::estimate_river_width(&g, x, z);
                     if width >= SMALL_RIVER_WIDTH_THRESHOLD {
                         large_river_pos = Some((x, z, width, col.bed, col.level));
@@ -1133,36 +1225,46 @@ mod tests {
                     }
                 }
             }
-            if large_river_pos.is_some() { break; }
+            if large_river_pos.is_some() {
+                break;
+            }
         }
 
         if let Some((rx, rz, width, _bed, level)) = large_river_pos {
             // Verify it's actually a large river
-            assert!(width >= SMALL_RIVER_WIDTH_THRESHOLD, "Found river width {width} < threshold");
+            assert!(
+                width >= SMALL_RIVER_WIDTH_THRESHOLD,
+                "Found river width {width} < threshold"
+            );
 
             // The river column itself is wet and should allow underwater entrances
             let is_wet = level != litho_core::WaterColumn::NONE
                 && (level > crate::water::SEA_LEVEL
-                    || (level == crate::water::SEA_LEVEL && g.water_column(f64::from(rx), f64::from(rz)).kind == litho_core::SurfaceKind::River));
+                    || (level == crate::water::SEA_LEVEL
+                        && g.water_column(f64::from(rx), f64::from(rz)).kind
+                            == litho_core::SurfaceKind::River));
             assert!(is_wet, "Large river column should be wet");
 
             // Find a dry bank column next to this large river
             let mut bank_pos = None;
             for dx in -3..=3 {
                 for dz in -3..=3 {
-                    if dx == 0 && dz == 0 { continue; }
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
                     let bx = rx + dx;
                     let bz = rz + dz;
                     let col = g.water_column(f64::from(bx), f64::from(bz));
-                    if col.level == litho_core::WaterColumn::NONE {
-                        let band = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay);
-                        if band.is_some() {
-                            bank_pos = Some((bx, bz, band.unwrap()));
-                            break;
-                        }
+                    if col.level == litho_core::WaterColumn::NONE
+                        && let Some(b) = cached_water_cave_band(&g, seed, bx, bz, Mode::Gameplay)
+                    {
+                        bank_pos = Some((bx, bz, b));
+                        break;
                     }
                 }
-                if bank_pos.is_some() { break; }
+                if bank_pos.is_some() {
+                    break;
+                }
             }
 
             if let Some((bx, bz, (_lo, hi))) = bank_pos {
@@ -1174,11 +1276,13 @@ mod tests {
                 );
                 assert!(
                     should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, hi - 2, bz),
-                    "Large river bank rim at y={} should be protected", hi - 2
+                    "Large river bank rim at y={} should be protected",
+                    hi - 2
                 );
                 assert!(
                     should_protect_bank_rim(&g, seed, Mode::Gameplay, bx, hi - 4, bz),
-                    "Large river bank rim at y={} should be protected", hi - 4
+                    "Large river bank rim at y={} should be protected",
+                    hi - 4
                 );
 
                 // Below the rim should NOT be protected (allow caves under bank)
@@ -1202,7 +1306,8 @@ mod tests {
                 let col = g.water_column(f64::from(x), f64::from(z));
                 if col.level != litho_core::WaterColumn::NONE
                     && col.kind == litho_core::SurfaceKind::River
-                    && col.bed != litho_core::WaterColumn::NONE {
+                    && col.bed != litho_core::WaterColumn::NONE
+                {
                     let width = crate::density::estimate_river_width(&g, x, z);
                     if width >= SMALL_RIVER_WIDTH_THRESHOLD {
                         large_river_pos = Some((x, z, width, col.bed, col.level));
@@ -1210,12 +1315,17 @@ mod tests {
                     }
                 }
             }
-            if large_river_pos.is_some() { break; }
+            if large_river_pos.is_some() {
+                break;
+            }
         }
 
         if let Some((rx, rz, width, bed, level)) = large_river_pos {
             // Verify it's actually a large river
-            assert!(width >= SMALL_RIVER_WIDTH_THRESHOLD, "Found river width {width} < threshold");
+            assert!(
+                width >= SMALL_RIVER_WIDTH_THRESHOLD,
+                "Found river width {width} < threshold"
+            );
 
             // Create waypoints that intersect this river's bed
             let waypoints = vec![Waypoint {
@@ -1228,7 +1338,11 @@ mod tests {
 
             let flood_level =
                 calculate_flood_level(&g, seed, Mode::Gameplay, GenVersion::V1DevW, &waypoints);
-            assert_eq!(flood_level, Some(level), "Flood level should be river water level for large river");
+            assert_eq!(
+                flood_level,
+                Some(level),
+                "Flood level should be river water level for large river"
+            );
         }
     }
 
@@ -1245,12 +1359,15 @@ mod tests {
                 if col.level != litho_core::WaterColumn::NONE
                     && col.level > crate::water::SEA_LEVEL
                     && col.kind != litho_core::SurfaceKind::River
-                    && col.bed != litho_core::WaterColumn::NONE {
+                    && col.bed != litho_core::WaterColumn::NONE
+                {
                     lake_pos = Some((x, z, col.bed, col.level));
                     break;
                 }
             }
-            if lake_pos.is_some() { break; }
+            if lake_pos.is_some() {
+                break;
+            }
         }
 
         if let Some((lx, lz, bed, level)) = lake_pos {
@@ -1265,38 +1382,55 @@ mod tests {
 
             let flood_level =
                 calculate_flood_level(&g, seed, Mode::Gameplay, GenVersion::V1DevW, &waypoints);
-            assert_eq!(flood_level, Some(level), "Flood level should be lake water level");
+            assert_eq!(
+                flood_level,
+                Some(level),
+                "Flood level should be lake water level"
+            );
         }
     }
 
     #[test]
     fn fill_material_floods_below_flood_level_logic() {
         // Test the fill logic directly without context
-        let flood_level = Some(66); // Example river level
+        let flood_val = 66;
+        let flood_level = Some(flood_val); // Example river level
         let bed = 64;
         let lava_level = LAVA_LEVEL;
 
         // Test flood_level logic: at or below flood_level -> water
-        for y in (bed - 10)..=flood_level.unwrap() {
+        for y in (bed - 10)..=flood_val {
             let should_be_water = flood_level.is_some_and(|f| y <= f);
-            assert!(should_be_water, "At y={y} with flood_level={flood_level:?} should be water");
+            assert!(
+                should_be_water,
+                "At y={y} with flood_level={flood_level:?} should be water"
+            );
         }
 
         // Above flood_level -> cave_air (not water)
-        for y in (flood_level.unwrap() + 1)..=(flood_level.unwrap() + 5) {
+        for y in (flood_val + 1)..=(flood_val + 5) {
             let should_be_water = flood_level.is_some_and(|f| y <= f);
-            assert!(!should_be_water, "At y={y} with flood_level={flood_level:?} should NOT be water");
+            assert!(
+                !should_be_water,
+                "At y={y} with flood_level={flood_level:?} should NOT be water"
+            );
         }
 
         // Without flood_level, below LAVA_LEVEL -> lava
         let no_flood: Option<i32> = None;
         let y = lava_level - 5;
         let should_be_lava = no_flood.is_none() && y <= lava_level;
-        assert!(should_be_lava, "At y={y} without flood_level should be lava");
+        assert!(
+            should_be_lava,
+            "At y={y} without flood_level should be lava"
+        );
 
         // Without flood_level, above LAVA_LEVEL -> cave_air
         let y = lava_level + 10;
         let should_be_lava = no_flood.is_none() && y <= lava_level;
-        assert!(!should_be_lava, "At y={y} without flood_level should NOT be lava (should be cave_air)");
+        assert!(
+            !should_be_lava,
+            "At y={y} without flood_level should NOT be lava (should be cave_air)"
+        );
     }
 }

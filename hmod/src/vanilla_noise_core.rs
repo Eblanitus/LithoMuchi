@@ -139,6 +139,7 @@ impl fmt::Display for InvalidBound {
 
 pub trait PositionalRandom {
     type Source: RandomSource;
+    #[allow(clippy::wrong_self_convention)]
     fn from_hash_of(&self, name: &str) -> Self::Source;
 }
 
@@ -305,8 +306,16 @@ fn lerp2(a: f32, b: f32, values: [f32; 4]) -> f32 {
 fn lerp3(fade: [f32; 3], values: [f32; 8]) -> f32 {
     lerp(
         fade[2],
-        lerp2(fade[0], fade[1], [values[0], values[1], values[2], values[3]]),
-        lerp2(fade[0], fade[1], [values[4], values[5], values[6], values[7]]),
+        lerp2(
+            fade[0],
+            fade[1],
+            [values[0], values[1], values[2], values[3]],
+        ),
+        lerp2(
+            fade[0],
+            fade[1],
+            [values[4], values[5], values[6], values[7]],
+        ),
     )
 }
 
@@ -377,6 +386,7 @@ impl PerlinNoise {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn sample_fast(
         &self,
         cell_x: i32,

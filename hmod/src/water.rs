@@ -52,6 +52,10 @@ use crate::ab_water::{
     is_special_bed_column as is_special_bed, is_special_shore_column as is_special_shore,
     patch_noise,
 };
+use crate::pflood_water::{
+    LakeInstance, LakeKind14, lake_in_cut, lake_kind_materials, lake_norm, proglacial_ice_at,
+    warped_radius,
+};
 
 /// Индексы `SURFACE_BLOCKS` для подражания соседу в `sealing`.
 const GRASS_SURFACE: usize = 0;
@@ -80,7 +84,11 @@ pub fn config_fields() -> Vec<DatapackField> {
             },
             DatapackValue::Text(DEFAULT_VERSION.as_str().to_owned()),
         ),
-        DatapackField::with_default("ab_test", DatapackFieldKind::Bool, DatapackValue::Bool(false)),
+        DatapackField::with_default(
+            "ab_test",
+            DatapackFieldKind::Bool,
+            DatapackValue::Bool(false),
+        ),
     ]
 }
 
@@ -121,6 +129,9 @@ impl WaterFeature {
                 water: request("minecraft:water"),
                 stone: request("minecraft:stone"),
                 dirt: request("minecraft:dirt"),
+                ice: request("minecraft:ice"),
+                snow_block: request("minecraft:snow_block"),
+                grass_block: request("minecraft:grass_block"),
                 bedrock: request("minecraft:bedrock"),
                 materials,
                 surfaces,
@@ -158,21 +169,66 @@ impl FeatureType for WaterFeature {
         if !chunk_belongs_to_litospherity(context, &generator, seed, mode, x0, z0) {
             return Ok(false);
         }
-        // Подстраховка интеграции: единый движок выбирается и по
-        // `AB_TEST_ACTIVE && version.is_w2()`, а не только по `ab_test: true`
-        // в JSON конфига (§аудит 0_5_2, п.6).
-        let ab_test = matches!(context.config().get("ab_test"), Some(DatapackValue::Bool(true)))
-            || (crate::ab_water::AB_TEST_ACTIVE && version.is_w2());
+        let pflood_active = crate::pflood_water::PFLOOD_ACTIVE && version.is_w2();
+        let ab_test = !pflood_active
+            && (matches!(
+                context.config().get("ab_test"),
+                Some(DatapackValue::Bool(true))
+            ) || (crate::ab_water::AB_TEST_ACTIVE && version.is_w2()));
         let mut columns = [WaterColumn::default(); SIDE * SIDE];
+        let mut lake_kinds = [None; SIDE * SIDE];
+        let mut in_shore_dists = [0_u8; SIDE * SIDE];
+        let mut special_lakes: Vec<LakeInstance> = Vec::new();
+        let mut last_pf: Option<crate::pflood_water::TileHandle> = None;
+        let mut last_tile: Option<crate::ab_water::TileHandle> = None;
         for j in 0..SIDE {
             for i in 0..SIDE {
                 let x = x0 - 1 + i as i32;
                 let z = z0 - 1 + j as i32;
-                columns[j * SIDE + i] = if ab_test {
-                    crate::ab_water::water_column(seed, mode, version, &generator, x, z)
+                let k = j * SIDE + i;
+                if pflood_active {
+                    if !last_pf.as_ref().is_some_and(|t| t.contains(x, z)) {
+                        last_pf = crate::pflood_water::tile_for_block(
+                            seed, mode, version, &generator, x, z,
+                        );
+                        if let Some(tile) = &last_pf {
+                            for inst in tile.special_lakes() {
+                                if !inst.intersects_rect(
+                                    f64::from(x0),
+                                    f64::from(z0),
+                                    f64::from(x0 + 16),
+                                    f64::from(z0 + 16),
+                                ) {
+                                    continue;
+                                }
+                                let dup = special_lakes.iter().any(|old| {
+                                    old.kind == inst.kind
+                                        && (old.cx - inst.cx).abs() < 0.5
+                                        && (old.cz - inst.cz).abs() < 0.5
+                                });
+                                if !dup {
+                                    special_lakes.push(inst.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tile) = &last_pf {
+                        columns[k] = tile.water_column(x, z);
+                        lake_kinds[k] = tile.lake_kind(x, z);
+                        in_shore_dists[k] = tile.in_shore_dist(x, z);
+                    }
+                } else if ab_test {
+                    if !last_tile.as_ref().is_some_and(|t| t.contains(x, z)) {
+                        last_tile =
+                            crate::ab_water::tile_for_block(seed, mode, version, &generator, x, z);
+                    }
+                    columns[k] = match &last_tile {
+                        Some(tile) => tile.water_column(x, z),
+                        None => WaterColumn::default(),
+                    };
                 } else {
-                    generator.water_column(f64::from(x), f64::from(z))
-                };
+                    columns[k] = generator.water_column(f64::from(x), f64::from(z));
+                }
             }
         }
 
@@ -206,6 +262,51 @@ impl FeatureType for WaterFeature {
                     continue;
                 }
                 let from = (surface - 1).min(max_y);
+                let is_pflood_lake = pflood_active && column.kind == SurfaceKind::Lake;
+                if is_pflood_lake {
+                    // Natural PFlood lake: fill top-down until the first real 3D solid block
+                    // (no CLEAR_ABOVE so soft 3D bank overhangs stay natural).
+                    let mut lowest = from + 1;
+                    let mut y = from;
+                    while y >= min_y {
+                        let pos = [x, y, z];
+                        let Some(old) = context.block(pos) else {
+                            return Ok(false);
+                        };
+                        if !context.is_air(old) && old.block() != palette.water.block() {
+                            if y < from && old.block() != palette.bedrock {
+                                let target = match bed_material(noise_seed, x, z, &column)
+                                    .and_then(|material| palette.material_state(material))
+                                {
+                                    Some(state) => state,
+                                    None if palette.is_topsoil(old.block()) => palette.dirt,
+                                    None => old,
+                                };
+                                if target != old && !context.set_block(pos, target, flags) {
+                                    return Ok(false);
+                                }
+                            }
+                            break;
+                        }
+                        if old != palette.water && !context.set_block(pos, palette.water, flags) {
+                            return Ok(false);
+                        }
+                        lowest = y;
+                        y -= 1;
+                    }
+                    if lowest > from {
+                        continue;
+                    }
+                    lowest_source[k] = Some(lowest);
+                    placed += 1;
+                    if lake_kinds[k] == Some(LakeKind14::Proglacial)
+                        && proglacial_ice_at(noise_seed, x, z, in_shore_dists[k])
+                        && !context.set_block([x, from, z], palette.ice, flags)
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 // `bed` is the highest solid block, not the lowest source; keep
                 // at least one source when the bank rounds to level - 1.
                 let floor = column.bed.min(from - 1);
@@ -266,6 +367,9 @@ impl FeatureType for WaterFeature {
                         return Ok(false);
                     }
                     placed_air_floor[k] = true;
+                } else if old.block() == palette.water.block() {
+                    // Flooded cave beneath the river/lake bed: let water connect
+                    // naturally without inserting a stone/sand/gravel barrier.
                 } else if old.block() != palette.bedrock {
                     let target = match bed_material(noise_seed, x, z, &column)
                         .and_then(|material| palette.material_state(material))
@@ -279,6 +383,21 @@ impl FeatureType for WaterFeature {
                     }
                 }
             }
+        }
+
+        // Special lakes (Cenote, Subglacial, Meteorite, Thermokarst, Oxbow, LandslideDam, Travertine).
+        if pflood_active && !special_lakes.is_empty() {
+            placed += apply_special_lakes_world(
+                context,
+                &palette,
+                noise_seed,
+                &special_lakes,
+                x0,
+                z0,
+                min_y,
+                max_y,
+                flags,
+            )?;
         }
 
         // Sealing: water must not leak into the air behind the bank.
@@ -307,6 +426,11 @@ impl FeatureType for WaterFeature {
                     }
                     let nx = x0 - 1 + (nk % SIDE) as i32;
                     let nz = z0 - 1 + (nk / SIDE) as i32;
+                    if pflood_active
+                        && is_inside_cenote_or_subglacial(noise_seed, &special_lakes, nx, nz)
+                    {
+                        continue;
+                    }
                     // Vanilla ocean is not air: never build a sealing dam into it.
                     if is_open_ocean(context, &palette, nx, nz) {
                         continue;
@@ -314,7 +438,10 @@ impl FeatureType for WaterFeature {
                     // Safeguard: if the adjacent column already has water at Y=SEA_LEVEL
                     // (e.g., real river mouth or ocean junction), don't build a clay dam -
                     // let them connect directly.
-                    if context.block([nx, SEA_LEVEL, nz]).is_some_and(|b| b == palette.water) {
+                    if context
+                        .block([nx, SEA_LEVEL, nz])
+                        .is_some_and(|b| b == palette.water)
+                    {
                         continue;
                     }
                     // Реальное положение сухого соседа: первый твёрдый блок
@@ -393,55 +520,103 @@ impl FeatureType for WaterFeature {
                         }
                     }
                 }
-                // Если колонна выехала за край склона (river над морем, а
-                // сухие соседи ниже), верхние стоячие источники заменяются
-                // на падающую воду: она падает строго вниз, без разлива
-                // вбок.
-                if column.kind == SurfaceKind::River && surface > SEA_LEVEL {
-                    let x = x0 - 1 + (k % SIDE) as i32;
-                    let z = z0 - 1 + (k / SIDE) as i32;
-                    let mut solids: Vec<Option<i32>> = Vec::new();
-                    for (dx, dz) in SIDES {
-                        let nk = side_index(k, dx, dz);
-                        if columns[nk].level != WaterColumn::NONE {
-                            continue;
-                        }
-                        let nx = x0 - 1 + (nk % SIDE) as i32;
-                        let nz = z0 - 1 + (nk / SIDE) as i32;
-                        if is_open_ocean(context, &palette, nx, nz) {
-                            continue;
-                        }
-                        // Под соседом обрыв без рельефа: считаем
-                        // поддержку `lowest - 1`, чтобы колонна над
-                        // обрывом полностью ушла в падающую воду.
-                        let solid = dry_neighbor_surface(context, nx, nz, top, lowest, min_y);
-                        solids.push(match solid {
-                            Some(s) => Some(s),
-                            None => Some(lowest - 1),
-                        });
+            }
+        }
+
+        // Cave waterfalls and cliff lips: convert river columns above or at sea
+        // level (excluding open ocean) into falling water when the bed opens
+        // into a cave or a dry neighbour drops sharply into void, removing any
+        // hanging 1-block stone plug.
+        for j in 1..=16 {
+            for i in 1..=16 {
+                let k = j * SIDE + i;
+                let column = columns[k];
+                let surface = column.level;
+                if column.kind != SurfaceKind::River
+                    || surface == WaterColumn::NONE
+                    || surface < SEA_LEVEL
+                {
+                    continue;
+                }
+                let Some(lowest) = lowest_source[k] else {
+                    continue;
+                };
+                let x = x0 - 1 + i as i32;
+                let z = z0 - 1 + j as i32;
+                if surface == SEA_LEVEL && is_open_ocean(context, &palette, x, z) {
+                    continue;
+                }
+                let mut top = (surface - 1).min(max_y);
+                if surface > SEA_LEVEL && incoming_top(&columns, k) >= surface {
+                    top = surface.min(max_y);
+                }
+                let cave_under_bed = placed_air_floor[k]
+                    && lowest - 1 > min_y
+                    && context
+                        .block([x, lowest - 2, z])
+                        .is_some_and(|b| context.is_air(b) || b.block() == palette.water.block());
+                let mut solids: Vec<Option<i32>> = Vec::new();
+                let mut has_cliff_neighbor = false;
+                for (dx, dz) in SIDES {
+                    let nk = side_index(k, dx, dz);
+                    if columns[nk].level != WaterColumn::NONE {
+                        continue;
                     }
-                    if let Some(ct) = clamp_top_from_solids(&solids) {
-                        let start = falling_start(ct, lowest);
-                        for y in start..=top {
-                            let pos = [x, y, z];
-                            if let Some(old) = context.block(pos)
-                                && old == palette.water
-                                && !context.set_block(pos, palette.falling, flags)
-                            {
+                    let nx = x0 - 1 + (nk % SIDE) as i32;
+                    let nz = z0 - 1 + (nk / SIDE) as i32;
+                    if is_open_ocean(context, &palette, nx, nz) {
+                        continue;
+                    }
+                    let solid = dry_neighbor_surface(context, nx, nz, top, lowest, min_y);
+                    match solid {
+                        Some(s) => {
+                            if solid_below_lowest(s, lowest) {
+                                has_cliff_neighbor = true;
+                            }
+                            solids.push(Some(s));
+                        }
+                        None => {
+                            has_cliff_neighbor = true;
+                            solids.push(Some(lowest - 1));
+                        }
+                    }
+                }
+                let start = if cave_under_bed || has_cliff_neighbor {
+                    lowest
+                } else if let Some(ct) = clamp_top_from_solids(&solids) {
+                    falling_start(ct, lowest)
+                } else {
+                    top + 1
+                };
+                if start <= top {
+                    for y in start..=top {
+                        let pos = [x, y, z];
+                        if let Some(old) = context.block(pos)
+                            && old == palette.water
+                            && !context.set_block(pos, palette.falling, flags)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if (start <= lowest || cave_under_bed) && placed_air_floor[k] {
+                    // Remove the hanging stone cap and stream falling water
+                    // down the cave shaft until solid rock or flooded water.
+                    let mut y = lowest - 1;
+                    let stop = min_y.max(lowest - 32);
+                    while y >= stop {
+                        let pos = [x, y, z];
+                        let Some(old) = context.block(pos) else {
+                            return Ok(false);
+                        };
+                        if (y == lowest - 1 && old == palette.stone) || context.is_air(old) {
+                            if !context.set_block(pos, palette.falling, flags) {
                                 return Ok(false);
                             }
+                        } else {
+                            break;
                         }
-                        if start <= lowest && placed_air_floor[k] {
-                            // Вся колонна ушла в падающую воду: убираем
-                            // висящий каменный блок под водопадом.
-                            let pos = [x, lowest - 1, z];
-                            if let Some(old) = context.block(pos)
-                                && (old == palette.stone || context.is_air(old))
-                                && !context.set_block(pos, palette.falling, flags)
-                            {
-                                return Ok(false);
-                            }
-                        }
+                        y -= 1;
                     }
                 }
             }
@@ -525,8 +700,7 @@ impl FeatureType for WaterFeature {
                 let k = j * SIDE + i;
                 let column = columns[k];
                 if column.level != WaterColumn::NONE
-                    || (column.body != WaterBody::DryBasin
-                        && column.kind != SurfaceKind::DryBasin)
+                    || (column.body != WaterBody::DryBasin && column.kind != SurfaceKind::DryBasin)
                 {
                     continue;
                 }
@@ -880,6 +1054,9 @@ struct Keys {
     water: BlockKey,
     stone: BlockKey,
     dirt: BlockKey,
+    ice: BlockKey,
+    snow_block: BlockKey,
+    grass_block: BlockKey,
     bedrock: BlockKey,
     materials: [Option<BlockKey>; 10],
     surfaces: [BlockKey; SURFACE_BLOCKS.len()],
@@ -900,7 +1077,9 @@ impl Keys {
             falling: context.state_with(self.water, &[("level", "8")]),
             stone: context.state(self.stone),
             dirt: context.state(self.dirt),
-            grass: context.state(self.surfaces[GRASS_SURFACE]),
+            ice: context.state(self.ice),
+            snow_block: context.state(self.snow_block),
+            grass: context.state(self.grass_block),
             snow: context.state(self.surfaces[SNOW_SURFACE]),
             bedrock: self.bedrock,
             materials,
@@ -916,11 +1095,411 @@ struct Palette {
     falling: BlockState,
     stone: BlockState,
     dirt: BlockState,
+    ice: BlockState,
+    snow_block: BlockState,
     grass: BlockState,
     snow: BlockState,
     bedrock: BlockKey,
     materials: [Option<BlockState>; 10],
     surfaces: [BlockKey; SURFACE_BLOCKS.len()],
+}
+
+#[inline]
+fn pf_smoothstep01(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn pf_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn is_inside_cenote_or_subglacial(
+    seed: u64,
+    special_lakes: &[LakeInstance],
+    wx: i32,
+    wz: i32,
+) -> bool {
+    let fx = f64::from(wx);
+    let fz = f64::from(wz);
+    for inst in special_lakes {
+        match inst.kind {
+            LakeKind14::Cenote => {
+                let d = (fx - inst.cx).hypot(fz - inst.cz);
+                let r_eff = warped_radius(seed, "cenote.edge", fx, fz, inst.radius, 0.26);
+                if d <= r_eff + 1.0 {
+                    return true;
+                }
+            }
+            LakeKind14::Subglacial => {
+                let d = (fx - inst.cx).hypot(fz - inst.cz);
+                let r_eff = warped_radius(seed, "lake.warp.sg", fx, fz, inst.radius, 0.20);
+                if d <= r_eff {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_column_top_solid(
+    context: &mut dyn FeatureContext,
+    palette: &Palette,
+    x: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Option<i32> {
+    let start = context
+        .height(HeightmapType::OceanFloorWg, x, z)
+        .map(|h| (h + 12).min(max_y))
+        .unwrap_or(max_y);
+    let mut y = start;
+    while y >= min_y {
+        let b = context.block([x, y, z])?;
+        if !context.is_air(b) && b.block() != palette.water.block() {
+            return Some(y);
+        }
+        y -= 1;
+    }
+    None
+}
+
+fn set_column_surface(
+    context: &mut dyn FeatureContext,
+    palette: &Palette,
+    x: i32,
+    z: i32,
+    old_top: i32,
+    new_top: i32,
+    flags: mod_api::BlockUpdateFlags,
+) -> bool {
+    if new_top > old_top {
+        for y in (old_top + 1)..=new_top {
+            let mat = if y == new_top {
+                palette.grass
+            } else {
+                palette.dirt
+            };
+            if !context.set_block([x, y, z], mat, flags) {
+                return false;
+            }
+        }
+        if let Some(old) = context.block([x, old_top, z])
+            && old.block() != palette.bedrock
+            && old.block() == palette.grass.block()
+            && !context.set_block([x, old_top, z], palette.dirt, flags)
+        {
+            return false;
+        }
+    } else if new_top < old_top {
+        for y in (new_top + 1)..=old_top {
+            if let Some(old) = context.block([x, y, z])
+                && old.block() != palette.bedrock
+                && !context.set_block([x, y, z], palette.air, flags)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_lake_water_col(
+    context: &mut dyn FeatureContext,
+    palette: &Palette,
+    x: i32,
+    z: i32,
+    old_top: i32,
+    wy: i32,
+    bed: i32,
+    bed_mat: BedMaterial,
+    flags: mod_api::BlockUpdateFlags,
+) -> bool {
+    for y in (wy + 1)..=old_top {
+        if let Some(old) = context.block([x, y, z])
+            && old.block() != palette.bedrock
+            && !context.set_block([x, y, z], palette.air, flags)
+        {
+            return false;
+        }
+    }
+    let from = (bed + 1).max(wy - 32);
+    for y in from..=wy {
+        if let Some(old) = context.block([x, y, z])
+            && old.block() != palette.bedrock
+            && old != palette.water
+            && !context.set_block([x, y, z], palette.water, flags)
+        {
+            return false;
+        }
+    }
+    if let Some(mat_state) = palette.material_state(bed_mat)
+        && let Some(old) = context.block([x, bed, z])
+        && old.block() != palette.bedrock
+        && !context.is_air(old)
+        && !context.set_block([x, bed, z], mat_state, flags)
+    {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_special_lakes_world(
+    context: &mut dyn FeatureContext,
+    palette: &Palette,
+    seed: u64,
+    special_lakes: &[LakeInstance],
+    x0: i32,
+    z0: i32,
+    min_y: i32,
+    max_y: i32,
+    flags: mod_api::BlockUpdateFlags,
+) -> Result<usize, FeatureError> {
+    let mut placed = 0_usize;
+    for inst in special_lakes {
+        let wy = inst.water_y.floor() as i32;
+        let (bed_mat, _) = lake_kind_materials(inst.kind);
+        for gz in 0..16 {
+            let z = z0 + gz;
+            let fz = f64::from(z);
+            for gx in 0..16 {
+                let x = x0 + gx;
+                let fx = f64::from(x);
+                let Some(top_now) = find_column_top_solid(context, palette, x, z, min_y, max_y)
+                else {
+                    continue;
+                };
+                let base_sy = f64::from(top_now);
+                match inst.kind {
+                    LakeKind14::Cenote => {
+                        let d = (fx - inst.cx).hypot(fz - inst.cz);
+                        let r_eff = warped_radius(seed, "cenote.edge", fx, fz, inst.radius, 0.26);
+                        let h = ((x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ (z as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+                        .rotate_left(17);
+                        let jitter = (((h & 63) as f64 / 63.0) * 2.0 - 1.0) * 0.9;
+                        let r_top = (r_eff + jitter).max(1.5);
+                        if d <= r_eff || d <= r_top {
+                            let bed = (wy - inst.depth.round().max(1.0) as i32).clamp(min_y, max_y);
+                            let rim_band = (top_now - 3).max(bed + 1);
+                            let y_start = (bed + 1).max(min_y);
+                            let y_end = top_now.min(max_y);
+                            for y in y_start..=y_end {
+                                let open = if y >= rim_band {
+                                    d <= r_top
+                                } else {
+                                    d <= r_eff
+                                };
+                                if !open {
+                                    continue;
+                                }
+                                let target = if y <= wy && d <= r_eff {
+                                    palette.water
+                                } else {
+                                    palette.air
+                                };
+                                if let Some(old) = context.block([x, y, z])
+                                    && old.block() != palette.bedrock
+                                    && old != target
+                                {
+                                    context.set_block([x, y, z], target, flags);
+                                }
+                            }
+                            if d <= r_eff
+                                && let Some(tuff) = palette.material_state(BedMaterial::Tuff)
+                                && let Some(old) = context.block([x, bed, z])
+                                && old.block() != palette.bedrock
+                            {
+                                context.set_block([x, bed, z], tuff, flags);
+                                placed += 1;
+                            }
+                        } else if d <= r_eff + 2.2 {
+                            let from = (wy - inst.depth.round() as i32 - 2).max(min_y);
+                            let to = (top_now - 2).min(max_y);
+                            for y in from..=to {
+                                if let Some(old) = context.block([x, y, z])
+                                    && !context.is_air(old)
+                                    && old.block() != palette.water.block()
+                                    && old.block() != palette.bedrock
+                                {
+                                    context.set_block([x, y, z], palette.stone, flags);
+                                }
+                            }
+                        }
+                    }
+                    LakeKind14::Subglacial => {
+                        let d = (fx - inst.cx).hypot(fz - inst.cz);
+                        let r_eff = warped_radius(seed, "lake.warp.sg", fx, fz, inst.radius, 0.20);
+                        if d <= r_eff {
+                            let ceil_y = wy.clamp(min_y + 2, max_y - 2);
+                            if top_now >= ceil_y + 2 {
+                                let u = (d / r_eff.max(1.0)).clamp(0.0, 1.0);
+                                let cav_h =
+                                    (inst.depth * (1.0 - 0.5 * u * u)).round().max(2.0) as i32;
+                                let floor_y = (ceil_y - cav_h).max(min_y);
+                                for y in (floor_y + 1)..=ceil_y {
+                                    if let Some(old) = context.block([x, y, z])
+                                        && old.block() != palette.bedrock
+                                    {
+                                        context.set_block([x, y, z], palette.water, flags);
+                                    }
+                                }
+                                for y in (ceil_y + 1)..=top_now.min(max_y) {
+                                    let mat = if y == top_now {
+                                        palette.snow_block
+                                    } else {
+                                        palette.ice
+                                    };
+                                    if let Some(old) = context.block([x, y, z])
+                                        && old.block() != palette.bedrock
+                                    {
+                                        context.set_block([x, y, z], mat, flags);
+                                    }
+                                }
+                                placed += 1;
+                            }
+                        }
+                    }
+                    LakeKind14::Meteorite => {
+                        let d = (fx - inst.cx).hypot(fz - inst.cz);
+                        let r_out =
+                            warped_radius(seed, "lake.warp.me.out", fx, fz, inst.radius, 0.10);
+                        let r_in =
+                            warped_radius(seed, "lake.warp.me.in", fx, fz, inst.inner_r, 0.14);
+                        if d <= r_in {
+                            let t = (1.0 - d / r_in.max(1.0)).clamp(0.0, 1.0);
+                            let target = inst.water_y + 0.5 + 3.2 * pf_smoothstep01(t);
+                            let h_new = pf_lerp(base_sy, target, 0.65);
+                            if h_new <= inst.water_y + 0.15 {
+                                let bed = (wy - 1).max(min_y);
+                                carve_lake_water_col(
+                                    context,
+                                    palette,
+                                    x,
+                                    z,
+                                    top_now,
+                                    wy,
+                                    bed,
+                                    BedMaterial::Sand,
+                                    flags,
+                                );
+                                placed += 1;
+                            } else {
+                                let new_top =
+                                    h_new.round().clamp(min_y as f64, max_y as f64) as i32;
+                                set_column_surface(context, palette, x, z, top_now, new_top, flags);
+                                if d >= r_in - 1.5
+                                    && let Some(sand) = palette.material_state(BedMaterial::Sand)
+                                {
+                                    context.set_block([x, new_top, z], sand, flags);
+                                }
+                            }
+                        } else if d < r_out {
+                            let edge_d = (d - r_in).min(r_out - d).max(0.0);
+                            let slope_t = pf_smoothstep01(edge_d / 5.0);
+                            let target_bed =
+                                inst.water_y - 0.9 - (inst.depth - 0.9).max(0.0) * slope_t;
+                            let bed = pf_lerp(base_sy, target_bed, 0.65)
+                                .min(inst.water_y - 0.6)
+                                .round()
+                                .max(min_y as f64) as i32;
+                            carve_lake_water_col(
+                                context, palette, x, z, top_now, wy, bed, bed_mat, flags,
+                            );
+                            placed += 1;
+                        } else if d <= r_out + 14.0 {
+                            let rim_target = if d <= r_out + 5.0 {
+                                let u = ((d - r_out) / 5.0).clamp(0.0, 1.0);
+                                inst.water_y + 0.3 + 3.0 * pf_smoothstep01(u)
+                            } else {
+                                let u = (1.0 - (d - (r_out + 5.0)) / 9.0).clamp(0.0, 1.0);
+                                base_sy + 3.0 * pf_smoothstep01(u)
+                            };
+                            let new_top = pf_lerp(base_sy, rim_target, 0.65)
+                                .round()
+                                .clamp(min_y as f64, max_y as f64)
+                                as i32;
+                            set_column_surface(context, palette, x, z, top_now, new_top, flags);
+                        }
+                    }
+                    LakeKind14::Oxbow | LakeKind14::LandslideDam => {
+                        let r_warp = warped_radius(seed, "lake.warp.ol", fx, fz, inst.radius, 0.16);
+                        let u = lake_norm(inst, fx, fz) * (inst.radius / r_warp.max(1.0));
+                        if u > 1.0 || (inst.kind == LakeKind14::Oxbow && lake_in_cut(inst, fx, fz))
+                        {
+                            continue;
+                        }
+                        let edge_t = pf_smoothstep01((1.0 - u) / 0.25);
+                        let target_bed = inst.water_y - 0.7 - (inst.depth - 0.7).max(0.0) * edge_t;
+                        let bed = pf_lerp(base_sy, target_bed, 0.60)
+                            .min(inst.water_y - 0.6)
+                            .round()
+                            .max(min_y as f64) as i32;
+                        carve_lake_water_col(
+                            context, palette, x, z, top_now, wy, bed, bed_mat, flags,
+                        );
+                        placed += 1;
+                    }
+                    LakeKind14::Travertine | LakeKind14::Thermokarst => {
+                        let (tag, warp, bank_w) = if inst.kind == LakeKind14::Travertine {
+                            ("lake.warp.tr", 0.25, 5.0)
+                        } else {
+                            ("lake.warp.th", 0.28, 3.0)
+                        };
+                        let mut best_in: Option<(f64, f64, f64, &crate::pflood_water::LakePool)> =
+                            None;
+                        let mut best_bank: Option<(f64, &crate::pflood_water::LakePool)> = None;
+                        for p in &inst.pools {
+                            let d = (fx - p.cx).hypot(fz - p.cz);
+                            let r_eff = warped_radius(seed, tag, fx, fz, p.radius, warp);
+                            if d <= r_eff {
+                                let u = d / r_eff.max(1.0);
+                                if best_in.is_none_or(|(bu, _, _, _)| u < bu) {
+                                    best_in = Some((u, d, r_eff, p));
+                                }
+                            } else if d <= r_eff + bank_w {
+                                let bd = d - r_eff;
+                                if best_bank.is_none_or(|(bb, _)| bd < bb) {
+                                    best_bank = Some((bd, p));
+                                }
+                            }
+                        }
+                        if let Some((_, d, r_eff, p)) = best_in {
+                            let pwy = p.water_y.floor() as i32;
+                            let edge_d = (r_eff - d).max(0.0);
+                            let slope_t = pf_smoothstep01(edge_d / 2.6);
+                            let target_bed = p.water_y - 0.7 - (p.depth - 0.7).max(0.0) * slope_t;
+                            let bed = pf_lerp(base_sy, target_bed, 0.60)
+                                .min(p.water_y - 0.6)
+                                .round()
+                                .max(min_y as f64) as i32;
+                            carve_lake_water_col(
+                                context, palette, x, z, top_now, pwy, bed, bed_mat, flags,
+                            );
+                            placed += 1;
+                        } else if let Some((bd, p)) = best_bank {
+                            let w = 0.60 * (1.0 - pf_smoothstep01(bd / bank_w));
+                            let new_top = pf_lerp(base_sy, p.water_y + 0.4, w)
+                                .round()
+                                .clamp(min_y as f64, max_y as f64)
+                                as i32;
+                            if new_top != top_now {
+                                set_column_surface(context, palette, x, z, top_now, new_top, flags);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(placed)
 }
 
 impl Palette {
@@ -1320,7 +1899,10 @@ mod tests {
             }
         }
         let total = mud + clay + native;
-        assert!(mud > 0 && clay > 0 && native > 0, "swamp needs all three zones");
+        assert!(
+            mud > 0 && clay > 0 && native > 0,
+            "swamp needs all three zones"
+        );
         let native_share = f64::from(native + clay) / f64::from(total);
         assert!(
             (0.10..=0.45).contains(&native_share),
@@ -1385,7 +1967,10 @@ mod tests {
                 }
             }
         }
-        assert!(clay > 0 && native > 0, "oxbow needs clay patches and ground");
+        assert!(
+            clay > 0 && native > 0,
+            "oxbow needs clay patches and ground"
+        );
         let clay_share = f64::from(clay) / f64::from(clay + native);
         assert!(
             (0.30..=0.80).contains(&clay_share),
@@ -1404,7 +1989,10 @@ mod tests {
         };
         for x in -12..12 {
             for z in -12..12 {
-                assert_eq!(bed_material(3, x, z, &underwash), Some(BedMaterial::Underwash));
+                assert_eq!(
+                    bed_material(3, x, z, &underwash),
+                    Some(BedMaterial::Underwash)
+                );
             }
         }
         assert!(is_special_shore(&underwash));
@@ -1427,11 +2015,9 @@ mod tests {
         for x in -48..48 {
             for z in -48..48 {
                 match bed_material(3, x, z, &wadi) {
-                    Some(
-                        BedMaterial::Gravel
-                        | BedMaterial::Sand
-                        | BedMaterial::Underwash,
-                    ) => patched += 1,
+                    Some(BedMaterial::Gravel | BedMaterial::Sand | BedMaterial::Underwash) => {
+                        patched += 1
+                    }
                     None => native += 1,
                     other => panic!("wadi bed must not place {other:?}"),
                 }

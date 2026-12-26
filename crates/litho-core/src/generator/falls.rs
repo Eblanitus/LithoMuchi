@@ -422,8 +422,10 @@ mod tests {
                         if acc + len >= lip.at && len > 0.0 {
                             let t = ((lip.at - acc) / len).clamp(0.0, 1.0);
                             let mid = seg.a.point.add(seg.b.point.sub(seg.a.point).scale(t));
-                            let cx = ((mid.x - g.spawn_shift.x) * g.params().block.l_blocks).round() as i64;
-                            let cz = ((mid.z - g.spawn_shift.z) * g.params().block.l_blocks).round() as i64;
+                            let cx = ((mid.x - g.spawn_shift.x) * g.params().block.l_blocks).round()
+                                as i64;
+                            let cz = ((mid.z - g.spawn_shift.z) * g.params().block.l_blocks).round()
+                                as i64;
                             for dx in -6..=6 {
                                 for dz in -6..=6 {
                                     let x = (cx + dx) as f64;
@@ -452,7 +454,8 @@ mod tests {
                 }
             }
         }
-        let (upper, lower) = found.expect("должен найтись хотя бы один реальный водопад FallTop->Plunge");
+        let (upper, lower) =
+            found.expect("должен найтись хотя бы один реальный водопад FallTop->Plunge");
         assert!(upper.level - lower.level >= 2);
         assert_eq!(
             (upper.flow, lower.flow),

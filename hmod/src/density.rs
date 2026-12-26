@@ -103,32 +103,7 @@ impl FieldDensity {
     ///   тропическое устье -> 0.78;
     /// - `Vegetation`: влажность поднимается по `gallery_strength` вдоль
     ///   новых рек и на тропических устьях (мангры).
-    fn column_value(
-        &self,
-        generator: &litho_core::Generator,
-        seed: i64,
-        x: i32,
-        z: i32,
-        cached_only: bool,
-    ) -> f64 {
-        let raw = generator.field_column(self.field, f64::from(x), f64::from(z));
-        if !crate::ab_water::AB_TEST_ACTIVE
-            || !matches!(
-                self.field,
-                Field::Ridges | Field::Erosion | Field::Vegetation
-            )
-        {
-            return raw;
-        }
-        let hint = crate::ab_water::biome_override(
-            seed,
-            self.mode,
-            self.version,
-            generator,
-            x,
-            z,
-            cached_only,
-        );
+    fn apply_biome_hint(&self, raw: f64, hint: Option<crate::ab_water::BiomeHint>) -> f64 {
         match self.field {
             Field::Ridges => {
                 if let Some(hint) = hint
@@ -138,14 +113,12 @@ impl FieldDensity {
                 {
                     return 0.0;
                 }
-                // Суша, на которой старая гидрология рисовала полосу реки:
-                // выталкиваем гребень W наружу, чтобы биом/долина не
-                // оставались от старой сети.
-                if raw.abs() < 0.085 {
-                    let old = generator.water_column(f64::from(x), f64::from(z));
-                    if old.level != WaterColumn::NONE || old.kind == SurfaceKind::River {
-                        return if raw >= 0.0 { raw + 0.16 } else { raw - 0.16 };
-                    }
+                // Суша вне новых рек/озёр: гарантированно выталкиваем `Ridges`
+                // за пределы ванильного интервала `minecraft:river` ([-0.05, 0.05]
+                // с запасом под 4×4 сглаживание биомов), без привязки к старым
+                // рекам `litho-core`.
+                if raw.abs() < 0.14 {
+                    return if raw >= 0.0 { 0.18 } else { -0.18 };
                 }
                 raw
             }
@@ -154,7 +127,8 @@ impl FieldDensity {
                     if hint.is_swamp || hint.is_tropical_estuary {
                         return 0.78;
                     }
-                    if hint.is_fresh_water && !hint.is_salt_or_dry && raw < -0.35 {
+                    if hint.is_fresh_water && !hint.is_salt_or_dry && !(-0.35..=0.50).contains(&raw)
+                    {
                         return 0.15;
                     }
                 }
@@ -173,6 +147,49 @@ impl FieldDensity {
             _ => raw,
         }
     }
+
+    fn column_value(
+        &self,
+        generator: &litho_core::Generator,
+        seed: i64,
+        x: i32,
+        z: i32,
+        cached_only: bool,
+    ) -> f64 {
+        let raw = generator.field_column(self.field, f64::from(x), f64::from(z));
+        let use_pflood = crate::pflood_water::PFLOOD_ACTIVE && self.version.is_w2();
+        if !use_pflood && !crate::ab_water::AB_TEST_ACTIVE {
+            return raw;
+        }
+        if !matches!(
+            self.field,
+            Field::Ridges | Field::Erosion | Field::Vegetation
+        ) {
+            return raw;
+        }
+        let hint = if use_pflood {
+            crate::pflood_water::biome_override(
+                seed,
+                self.mode,
+                self.version,
+                generator,
+                x,
+                z,
+                cached_only,
+            )
+        } else {
+            crate::ab_water::biome_override(
+                seed,
+                self.mode,
+                self.version,
+                generator,
+                x,
+                z,
+                cached_only,
+            )
+        };
+        self.apply_biome_hint(raw, hint)
+    }
 }
 
 impl DensityFunction for FieldDensity {
@@ -190,6 +207,25 @@ impl DensityFunction for FieldDensity {
         let Ok(generator) = generator_for(seed, self.version, self.mode) else {
             return clamp_to_range(0.0, range);
         };
+        if crate::pflood_water::PFLOOD_ACTIVE
+            && self.version.is_w2()
+            && matches!(self.field, Field::Offset | Field::Calm)
+        {
+            let (sy, calm) = crate::pflood_water::terrain_fields_cached_only(
+                seed,
+                self.mode,
+                self.version,
+                &generator,
+                position[0],
+                position[2],
+            );
+            let raw = match self.field {
+                Field::Offset => (sy - 128.0) / 128.0,
+                Field::Calm => calm,
+                _ => 0.0,
+            };
+            return clamp_to_range(raw, range);
+        }
         if crate::ab_water::AB_TEST_ACTIVE
             && self.version.is_w2()
             && matches!(self.field, Field::Offset | Field::Calm)
@@ -209,14 +245,17 @@ impl DensityFunction for FieldDensity {
             };
             return clamp_to_range(raw, range);
         }
-        if crate::ab_water::AB_TEST_ACTIVE
+        if (crate::pflood_water::PFLOOD_ACTIVE || crate::ab_water::AB_TEST_ACTIVE)
             && self.version.is_w2()
             && matches!(
                 self.field,
                 Field::Ridges | Field::Erosion | Field::Vegetation
             )
         {
-            // В `sample` тайлы не строим: только готовые (cached_only).
+            // `sample()` (поиск спавна, структур, LOD) не строит тайлы на
+            // далёких точках и не вымывает кеш; выталкивание старых рек в
+            // `column_value` уже работает при `hint = None`. В `fill()`
+            // (реальная генерация чанков) остаётся `cached_only = false`.
             return clamp_to_range(
                 self.column_value(&generator, seed, position[0], position[2], true),
                 range,
@@ -282,38 +321,121 @@ impl DensityFunction for FieldDensity {
 
         // Buffer layout is strictly Y fastest, then X, then Z.
         // Because all column fields are Y-invariant, evaluate once per (x, z).
-        let use_ab = crate::ab_water::AB_TEST_ACTIVE
+        let use_pflood = crate::pflood_water::PFLOOD_ACTIVE
             && self.version.is_w2()
             && matches!(self.field, Field::Offset | Field::Calm);
-        let use_ab_biome = crate::ab_water::AB_TEST_ACTIVE
+        let use_pflood_biome = crate::pflood_water::PFLOOD_ACTIVE
             && self.version.is_w2()
             && matches!(
                 self.field,
                 Field::Ridges | Field::Erosion | Field::Vegetation
             );
+        let use_ab = !use_pflood
+            && crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(self.field, Field::Offset | Field::Calm);
+        let use_ab_biome = !use_pflood_biome
+            && crate::ab_water::AB_TEST_ACTIVE
+            && self.version.is_w2()
+            && matches!(
+                self.field,
+                Field::Ridges | Field::Erosion | Field::Vegetation
+            );
+        let mut last_pf: Option<crate::pflood_water::TileHandle> = None;
+        let mut last_tile: Option<crate::ab_water::TileHandle> = None;
         let mut index = 0;
         for iz in 0..count[2] {
             let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
             let z = f64::from(bz);
             for ix in 0..count[0] {
                 let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
-                let raw = if use_ab {
-                    let (sy, calm) = crate::ab_water::terrain_fields(
-                        seed,
-                        self.mode,
-                        self.version,
-                        &generator,
-                        bx,
-                        bz,
-                    );
+                let raw = if use_pflood {
+                    if !last_pf.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                        last_pf = crate::pflood_water::tile_for_block(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        );
+                    }
+                    let (sy, calm) = match &last_pf {
+                        Some(tile) => tile.terrain_fields(bx, bz),
+                        None => crate::pflood_water::terrain_fields(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        ),
+                    };
+                    match self.field {
+                        Field::Offset => (sy - 128.0) / 128.0,
+                        Field::Calm => calm,
+                        _ => 0.0,
+                    }
+                } else if use_pflood_biome {
+                    if !last_pf.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                        last_pf = crate::pflood_water::tile_for_block(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        );
+                    }
+                    let raw = generator.field_column(self.field, f64::from(bx), z);
+                    let hint = last_pf
+                        .as_ref()
+                        .and_then(|tile| tile.biome_override(&generator, bx, bz));
+                    self.apply_biome_hint(raw, hint)
+                } else if use_ab {
+                    if !last_tile.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                        last_tile = crate::ab_water::tile_for_block(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        );
+                    }
+                    let (sy, calm) = match &last_tile {
+                        Some(tile) => tile.terrain_fields(bx, bz),
+                        None => crate::ab_water::terrain_fields(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        ),
+                    };
                     match self.field {
                         Field::Offset => (sy - 128.0) / 128.0,
                         Field::Calm => calm,
                         _ => 0.0,
                     }
                 } else if use_ab_biome {
-                    // В `fill` тайлы строим свободно (cached_only = false).
-                    self.column_value(&generator, seed, bx, bz, false)
+                    // В `fill` тайлы строим свободно, но кэшируем `TileHandle` на чанк.
+                    if !last_tile.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                        last_tile = crate::ab_water::tile_for_block(
+                            seed,
+                            self.mode,
+                            self.version,
+                            &generator,
+                            bx,
+                            bz,
+                        );
+                    }
+                    let raw = generator.field_column(self.field, f64::from(bx), z);
+                    let hint = last_tile
+                        .as_ref()
+                        .and_then(|tile| tile.biome_override(&generator, bx, bz));
+                    self.apply_biome_hint(raw, hint)
                 } else {
                     generator.field_column(self.field, f64::from(bx), z)
                 };
@@ -658,6 +780,36 @@ pub(crate) fn estimate_river_width_active(
     rx: i32,
     rz: i32,
 ) -> f64 {
+    if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+        let column =
+            |x: i32, z: i32| crate::pflood_water::water_column_cell(seed, mode, version, g, x, z);
+        let (mut sx, mut sz) = (1_i32, 1_i32);
+        for dir in [-1_i32, 1] {
+            for k in 1..=8 {
+                let c = column(rx + dir * k * 3, rz);
+                if (is_wet_column(&c) || is_submerged_sea_column(&c))
+                    && c.kind == SurfaceKind::River
+                {
+                    sx += 3;
+                } else {
+                    break;
+                }
+            }
+        }
+        for dir in [-1_i32, 1] {
+            for k in 1..=8 {
+                let c = column(rx, rz + dir * k * 3);
+                if (is_wet_column(&c) || is_submerged_sea_column(&c))
+                    && c.kind == SurfaceKind::River
+                {
+                    sz += 3;
+                } else {
+                    break;
+                }
+            }
+        }
+        return f64::from(sx.min(sz));
+    }
     if crate::ab_water::AB_TEST_ACTIVE && version.is_w2() {
         let column =
             |x: i32, z: i32| crate::ab_water::water_column_cell(seed, mode, version, g, x, z);
@@ -929,7 +1081,9 @@ pub(crate) fn cached_water_cave_band_active(
     x: i32,
     z: i32,
 ) -> Option<(i32, i32)> {
-    if crate::ab_water::AB_TEST_ACTIVE && version.is_w2() {
+    if crate::pflood_water::PFLOOD_ACTIVE && version.is_w2() {
+        crate::pflood_water::cave_band(seed, mode, version, generator, x, z)
+    } else if crate::ab_water::AB_TEST_ACTIVE && version.is_w2() {
         crate::ab_water::cave_band(seed, mode, version, generator, x, z)
     } else {
         cached_water_cave_band(generator, seed, x, z, mode)
@@ -982,26 +1136,25 @@ impl DensityFunction for WaterCaveBuffer {
         let x = position[0];
         let z = position[2];
         let y = position[1];
+        if crate::pflood_water::PFLOOD_ACTIVE && self.version.is_w2() {
+            let band =
+                crate::pflood_water::cave_band_cached_only(seed, self.mode, self.version, x, z);
+            return Self::value_in_band(band, y);
+        }
         if crate::ab_water::AB_TEST_ACTIVE && self.version.is_w2() {
             let band = crate::ab_water::cave_band_cached_only(seed, self.mode, self.version, x, z);
             return Self::value_in_band(band, y);
         }
-        
+
         // Check the regular water cave band first
-        let band = cached_water_cave_band(
-            generator.as_ref(),
-            seed,
-            x,
-            z,
-            self.mode,
-        );
+        let band = cached_water_cave_band(generator.as_ref(), seed, x, z, self.mode);
         let band_value = Self::value_in_band(band, y);
-        
+
         // If band already returns SOLID, use it
         if band_value == WATER_CAVE_BUFFER_SOLID {
             return band_value;
         }
-        
+
         // Shield for dry columns near rivers: seal shallow band Y=55..=64
         // to prevent vanilla Y=63 water from spawning without sealing down to bedrock
         if in_vanilla_water_shield_y(y)
@@ -1009,7 +1162,7 @@ impl DensityFunction for WaterCaveBuffer {
         {
             return WATER_CAVE_BUFFER_SOLID;
         }
-        
+
         WATER_CAVE_BUFFER_OPEN
     }
 
@@ -1048,14 +1201,60 @@ impl DensityFunction for WaterCaveBuffer {
         let y_overlaps_shield =
             y_hi >= VANILLA_WATER_SHIELD_MIN_Y && y_lo <= VANILLA_WATER_SHIELD_MAX_Y;
 
-        if crate::ab_water::AB_TEST_ACTIVE && self.version.is_w2() {
+        if crate::pflood_water::PFLOOD_ACTIVE && self.version.is_w2() {
+            let mut last_tile: Option<crate::pflood_water::TileHandle> = None;
             let mut index = 0;
             for iz in 0..count[2] {
                 let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
                 for ix in 0..count[0] {
                     let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
                     let band = generator.as_deref().and_then(|g| {
-                        crate::ab_water::cave_band(seed, self.mode, self.version, g, bx, bz)
+                        if !last_tile.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                            last_tile = crate::pflood_water::tile_for_block(
+                                seed,
+                                self.mode,
+                                self.version,
+                                g,
+                                bx,
+                                bz,
+                            );
+                        }
+                        last_tile.as_ref().and_then(|tile| tile.cave_band(bx, bz))
+                    });
+                    let end = index + count[1];
+                    match band {
+                        None => out[index..end].fill(WATER_CAVE_BUFFER_OPEN),
+                        Some((lo, hi)) => {
+                            for (iy, value) in out[index..end].iter_mut().enumerate() {
+                                let by = origin[1].wrapping_add((iy as i32).wrapping_mul(step[1]));
+                                *value = Self::value_in_band(Some((lo, hi)), by);
+                            }
+                        }
+                    }
+                    index = end;
+                }
+            }
+            return;
+        }
+        if crate::ab_water::AB_TEST_ACTIVE && self.version.is_w2() {
+            let mut last_tile: Option<crate::ab_water::TileHandle> = None;
+            let mut index = 0;
+            for iz in 0..count[2] {
+                let bz = origin[2].wrapping_add((iz as i32).wrapping_mul(step[2]));
+                for ix in 0..count[0] {
+                    let bx = origin[0].wrapping_add((ix as i32).wrapping_mul(step[0]));
+                    let band = generator.as_deref().and_then(|g| {
+                        if !last_tile.as_ref().is_some_and(|t| t.contains(bx, bz)) {
+                            last_tile = crate::ab_water::tile_for_block(
+                                seed,
+                                self.mode,
+                                self.version,
+                                g,
+                                bx,
+                                bz,
+                            );
+                        }
+                        last_tile.as_ref().and_then(|tile| tile.cave_band(bx, bz))
                     });
                     let end = index + count[1];
                     match band {
@@ -1086,9 +1285,9 @@ impl DensityFunction for WaterCaveBuffer {
 
                 // Check once per column if it needs the shallow vanilla water shield
                 let needs_shield = y_overlaps_shield
-                    && generator.as_deref().is_some_and(|g| {
-                        is_dry_column_near_river(g, seed, bx, bz, self.mode)
-                    });
+                    && generator
+                        .as_deref()
+                        .is_some_and(|g| is_dry_column_near_river(g, seed, bx, bz, self.mode));
 
                 match band {
                     None => {
@@ -1337,7 +1536,12 @@ mod tests {
             }
         }
         assert!(lo <= hi);
-        let exp_hi = if own.surface <= WATER_CAVE_BUFFER_RIVER_LEVEL_MIN + 9 { own.surface } else { hi.min(own.surface) }; assert_eq!(band, (lo, exp_hi));
+        let exp_hi = if own.surface <= WATER_CAVE_BUFFER_RIVER_LEVEL_MIN + 9 {
+            own.surface
+        } else {
+            hi.min(own.surface)
+        };
+        assert_eq!(band, (lo, exp_hi));
         assert!(band.1 <= own.surface, "must not seal air above the bank");
         assert!(
             band.1 >= 65 - 1,
@@ -1380,22 +1584,28 @@ mod tests {
         // and should be sealed down to Y=64 to prevent vanilla Y=63 water.
         let seed = 42_i64;
         let g = Generator::new(seed, Mode::Gameplay, GenVersion::V1DevW).unwrap();
-        
+
         let river_x = 3633;
         let river_z = -6362;
         let dry_x = 3633;
         let dry_z = -6374;
-        
+
         // Verify the river column is our river (level > SEA_LEVEL, kind == River)
         let river_col = g.water_column(f64::from(river_x), f64::from(river_z));
-        assert!(river_col.level > crate::water::SEA_LEVEL, "River should be above sea level");
+        assert!(
+            river_col.level > crate::water::SEA_LEVEL,
+            "River should be above sea level"
+        );
         assert_eq!(river_col.kind, SurfaceKind::River, "Should be a river");
-        
+
         // Verify the dry column is dry
         let dry_col = g.water_column(f64::from(dry_x), f64::from(dry_z));
         assert!(!is_wet_column(&dry_col), "Dry column should not be wet");
-        assert!(!is_submerged_sea_column(&dry_col), "Dry column should not be submerged sea");
-        
+        assert!(
+            !is_submerged_sea_column(&dry_col),
+            "Dry column should not be submerged sea"
+        );
+
         let info = cached_nearest_river(&g, seed, dry_x, dry_z, Mode::Gameplay)
             .expect("nearest river exists");
         let dx = f64::from(dry_x.saturating_sub(info.rx));
@@ -1404,24 +1614,36 @@ mod tests {
             dx.hypot(dz) <= info.bank_radius,
             "Dry column should be within river bank radius"
         );
-        
+
         // Test the shield: at Y=64 and below, should be SOLID
         let df = WaterCaveBuffer {
             mode: Mode::Gameplay,
             version: GenVersion::V1DevW,
         };
-        
+
         // At Y=64 (SEA_LEVEL + 1) - should be SOLID due to shield
-        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL + 1, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
-        
+        assert_eq!(
+            df.sample([dry_x, crate::water::SEA_LEVEL + 1, dry_z], seed),
+            WATER_CAVE_BUFFER_SOLID
+        );
+
         // At Y=63 (SEA_LEVEL) - should be SOLID due to shield
-        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
-        
+        assert_eq!(
+            df.sample([dry_x, crate::water::SEA_LEVEL, dry_z], seed),
+            WATER_CAVE_BUFFER_SOLID
+        );
+
         // At Y=62 - should be SOLID due to shield
-        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL - 1, dry_z], seed), WATER_CAVE_BUFFER_SOLID);
-        
+        assert_eq!(
+            df.sample([dry_x, crate::water::SEA_LEVEL - 1, dry_z], seed),
+            WATER_CAVE_BUFFER_SOLID
+        );
+
         // At Y=65 (above SEA_LEVEL + 1) - should be OPEN (no band, no shield above 64)
-        assert_eq!(df.sample([dry_x, crate::water::SEA_LEVEL + 2, dry_z], seed), WATER_CAVE_BUFFER_OPEN);
+        assert_eq!(
+            df.sample([dry_x, crate::water::SEA_LEVEL + 2, dry_z], seed),
+            WATER_CAVE_BUFFER_OPEN
+        );
     }
 
     #[test]
@@ -1658,12 +1880,11 @@ mod tests {
         const STEP: [i32; 3] = [4, 8, 4];
         const SEED: i64 = 42;
         let dfs = |mode: Mode| {
-            FIELDS
-                .map(|field| FieldDensity {
-                    field,
-                    mode,
-                    version: GenVersion::V1DevW,
-                })
+            FIELDS.map(|field| FieldDensity {
+                field,
+                mode,
+                version: GenVersion::V1DevW,
+            })
         };
 
         // Один чанк: 8 полей на латтисе чанка; возвращает FNV-хеш битов всех
